@@ -23,7 +23,7 @@ log = logging.getLogger("audit_crawler.api.auth")
 _TOKEN_ALGORITHM = "HS256"
 _TOKEN_ISSUER = "nexus-audit-crawler-api"
 _TOKEN_AUDIENCE = "nexus-management-console"
-ACCESS_TOKEN_TTL_SECONDS = 900
+ACCESS_TOKEN_TTL_SECONDS = 3600
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -47,7 +47,8 @@ class AuthConfigurationError(Exception):
 def hash_operator_password(password: str) -> str:
     """Create a scrypt password hash for the operator environment setting."""
     if len(password) < 12:
-        raise ValueError("Operator passwords must contain at least 12 characters.")
+        raise ValueError(
+            "Operator passwords must contain at least 12 characters.")
 
     salt = secrets.token_bytes(_SCRYPT_SALT_BYTES)
     digest = hashlib.scrypt(
@@ -58,7 +59,8 @@ def hash_operator_password(password: str) -> str:
         p=_SCRYPT_P,
         dklen=_SCRYPT_KEY_BYTES,
     )
-    encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    def encode(value): return base64.urlsafe_b64encode(
+        value).rstrip(b"=").decode("ascii")
     return f"scrypt${encode(salt)}${encode(digest)}"
 
 
@@ -67,7 +69,8 @@ def _decode_password_hash(password_hash: str) -> tuple[bytes, bytes]:
         algorithm, encoded_salt, encoded_digest = password_hash.split("$")
         if algorithm != "scrypt":
             raise ValueError
-        decode = lambda value: base64.b64decode(
+
+        def decode(value): return base64.b64decode(
             value + "=" * (-len(value) % 4),
             altchars=b"-_",
             validate=True,
@@ -75,10 +78,12 @@ def _decode_password_hash(password_hash: str) -> tuple[bytes, bytes]:
         salt = decode(encoded_salt)
         expected_digest = decode(encoded_digest)
     except (ValueError, binascii.Error) as exc:
-        raise AuthConfigurationError("The configured operator password hash is invalid.") from exc
+        raise AuthConfigurationError(
+            "The configured operator password hash is invalid.") from exc
 
     if len(salt) != _SCRYPT_SALT_BYTES or len(expected_digest) != _SCRYPT_KEY_BYTES:
-        raise AuthConfigurationError("The configured operator password hash is invalid.")
+        raise AuthConfigurationError(
+            "The configured operator password hash is invalid.")
     return salt, expected_digest
 
 
@@ -87,7 +92,8 @@ def _configured_credentials() -> tuple[str, str, str]:
     password_hash = settings.API_OPERATOR_PASSWORD_HASH
     token_secret = settings.API_TOKEN_SECRET
     if not username or not password_hash or len(token_secret.encode("utf-8")) < 32:
-        log.error("Operator credentials and a 32-character token secret must be configured.")
+        log.error(
+            "Operator credentials and a 32-character token secret must be configured.")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="API authentication is not configured.",
@@ -178,7 +184,8 @@ async def require_authenticated_principal(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> Principal:
     """Verify a FastAPI-issued bearer token and attach its operator principal."""
-    token = credentials.credentials if credentials and credentials.scheme.lower() == "bearer" else None
+    token = credentials.credentials if credentials and credentials.scheme.lower(
+    ) == "bearer" else None
     if token is None:
         raise _unauthorized()
 
