@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy import Select, select
+from sqlalchemy import Select, and_, case, func, select
 
 from app.models.schema import UrlInventory
 from app.utils.utilities import canonicalize_url
@@ -76,13 +76,38 @@ async def upsert_inventory(
         http_status=http_status,
         content_type=content_type,
     )
-    statement = insert(UrlInventory).values(**values).on_conflict_do_update(
+    insert_statement = insert(UrlInventory).values(**values)
+    excluded = insert_statement.excluded
+    update_values = {
+        key: value
+        for key, value in values.items()
+        if key not in {"crawl_id", "normalized_url", "original_url", "discovered_at"}
+    }
+    stale_queued_update = and_(
+        excluded.processing_status == "queued",
+        UrlInventory.processing_status.in_(
+            {"processed", "failed", "excluded", "unavailable"}
+        ),
+    )
+    for key in (
+        "discovery_status",
+        "processing_status",
+        "exclusion_reason",
+        "matched_rule_id",
+        "http_status",
+        "content_type",
+    ):
+        update_values[key] = case(
+            (stale_queued_update, getattr(UrlInventory, key)),
+            else_=getattr(excluded, key),
+        )
+    update_values["page_id"] = func.coalesce(excluded.page_id, UrlInventory.page_id)
+    update_values["processed_at"] = func.coalesce(
+        excluded.processed_at, UrlInventory.processed_at
+    )
+    statement = insert_statement.on_conflict_do_update(
         constraint="uq_inventory_crawl_url",
-        set_={
-            key: value
-            for key, value in values.items()
-            if key not in {"crawl_id", "normalized_url", "original_url", "discovered_at"}
-        },
+        set_=update_values,
     )
     await session.execute(statement)
 
