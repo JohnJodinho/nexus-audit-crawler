@@ -179,7 +179,7 @@ async def janitor_loop(
             is_complete = await evaluate_crawl_completion(redis, crawl_id)
             if is_complete:
                 log.info("[JANITOR] Crawl '%s' meets all completion conditions. Triggering consolidation...", crawl_id)
-                summary = await run_crawl_consolidation(crawl_id)
+                summary = await run_crawl_consolidation(crawl_id, redis=redis)
                 if summary:
                     log.info("[JANITOR] Crawl '%s' successfully consolidated and marked 'finished'.", crawl_id)
                     break
@@ -382,10 +382,21 @@ async def evaluate_crawl_completion(redis: aioredis.Redis, crawl_id: str) -> boo
     return True
 
 
-async def run_crawl_consolidation(crawl_id: str) -> Optional[dict]:
+async def run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None = None) -> Optional[dict]:
     """
     Execute consolidation on the Postgres database for the given crawl_id.
     """
+    owns_redis = redis is None
+    if owns_redis:
+        redis = create_redis_pool()
+    try:
+        return await _run_crawl_consolidation(crawl_id, redis)
+    finally:
+        if owns_redis and redis is not None:
+            await redis.aclose()
+
+
+async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None) -> Optional[dict]:
     async with async_session_factory() as session:
         # Determine target UUID deterministically
         try:
@@ -423,12 +434,13 @@ async def run_crawl_consolidation(crawl_id: str) -> Optional[dict]:
             session,
             crawl.id,
             "crawl.status_changed",
-            {"crawl_id": crawl_id, "from": previous_status, "to": "consolidating"},
+            {"crawl_id": crawl_id, "from": previous_status, "to": "consolidating", "status": "consolidating"},
+            redis=redis,
         )
         await session.commit()
 
         # Run consolidation
-        report = await consolidate_crawl(session=session, crawl_uuid=crawl.id, crawl_id=crawl_id)
+        report = await consolidate_crawl(session=session, crawl_uuid=crawl.id, crawl_id=crawl_id, redis=redis)
         return report
 
 
@@ -458,6 +470,23 @@ async def _cli_main() -> None:
         "--seed",
         metavar="URL",
         help="Seed URL to enqueue (e.g. https://example.com).",
+    )
+
+    # Alias used by .github/workflows/crawler_dispatch.yml for manual runs
+    # (``python -m app.orchestrator --url ... --depth ...``).
+    mode_group.add_argument(
+        "--url",
+        metavar="URL",
+        dest="seed",
+        help="Alias for --seed (manual workflow dispatch compatibility).",
+    )
+
+    parser.add_argument(
+        "--depth",
+        metavar="DEPTH",
+        type=int,
+        default=0,
+        help="Seed depth for --seed/--url (default 0).",
     )
 
     mode_group.add_argument(
@@ -515,6 +544,12 @@ async def _cli_main() -> None:
 
     args = parser.parse_args()
 
+    # --domain may be omitted when it can be derived from the seed URL;
+    # the manual workflow dispatch passes only --url/--crawl-id/--depth.
+    if args.seed and not args.domain:
+        from urllib.parse import urlparse as _urlparse
+
+        args.domain = _urlparse(args.seed).netloc.lower() or None
     if args.seed and not args.domain:
         parser.error("--domain is required when --seed is used.")
 
@@ -560,7 +595,7 @@ async def _cli_main() -> None:
 
         # --seed mode
         await ensure_consumer_group(redis, crawl_id)
-        msg_id = await publish_seed_url(redis, args.seed, args.domain, crawl_id)
+        msg_id = await publish_seed_url(redis, args.seed, args.domain, crawl_id, depth=args.depth)
         print(f"Published: {msg_id}")
 
     finally:

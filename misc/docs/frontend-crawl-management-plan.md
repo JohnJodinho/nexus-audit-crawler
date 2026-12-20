@@ -72,12 +72,12 @@ Operator browser
 - API defaults should populate the crawl form; additional crawl limits/categories are optional advanced settings.
 - All browser-side timed polling is replaced by authenticated Server-Sent Events (SSE); the UI uses REST snapshots for initial loads and after relevant events.
 - Existing API services remain the source of crawl data; no console datastore.
-- Use a FastAPI-hosted username/password login for one operator. FastAPI verifies the password and issues a signed 15-minute bearer token; the browser keeps it in memory only.
+- Use a FastAPI-hosted username/password login for one operator. FastAPI verifies the password and issues a signed 60-minute bearer token; the browser keeps it in memory only.
 - Require authorization for all API reads and mutations; allow only the configured operator in V1.
 - No other API clients are currently active. Do not share the operator password or token with automation; define a separate service-authentication mechanism if a trusted integration is later required.
 - Retain server-side action audit records in Postgres for one year.
 - Vercel Preview deployments must not access production crawl data or receive production operator credentials.
-- Frontend implementation defaults are React + TypeScript and Fluent UI v9.
+- Frontend implementation defaults are React + TypeScript. (An earlier revision of this plan named Fluent UI v9; the console has no `@fluentui/*` dependency — its UI is React + TypeScript with lucide-react icons and its own styles.)
 - Use SSE for all live browser updates: lifecycle/progress, page and finding availability, telemetry/DLQ changes, and action outcomes. SSE sends durable change notifications; the UI fetches current REST snapshots after events.
 - SSE replaces browser timer polling only. Existing server-side Redis stream consumers and janitor reads remain unchanged.
 - Keep repository naming and final Joule Dynamics logo/brand assets open for the frontend planning/implementation step.
@@ -127,7 +127,7 @@ Use the `/api/crawls` prefix at the existing API base URL. Confirm response shap
 
 ### Plain-language explanation
 
-FastAPI itself handles sign-in. The console sends the username and password to `POST /api/auth/login` over HTTPS. FastAPI checks the configured username and scrypt password hash, then signs a bearer token that expires after 15 minutes. Every crawl-data, mutation, and SSE route verifies that signature and expiry on the server. The frontend is not trusted to grant itself access.
+FastAPI itself handles sign-in. The console sends the username and password to `POST /api/auth/login` over HTTPS. FastAPI checks the configured username and scrypt password hash, then signs a bearer token that expires after 60 minutes. Every crawl-data, mutation, and SSE route verifies that signature and expiry on the server. The frontend is not trusted to grant itself access.
 
 The API uses one operator account. Store `API_OPERATOR_USERNAME`, `API_OPERATOR_PASSWORD_HASH`, and a randomly generated `API_TOKEN_SECRET` in Render's managed environment settings. Generate the password hash locally with `scripts/generate_api_password_hash.py`; never store the raw password or signing secret in the repository. Login attempts are rate-limited through Redis. The SPA keeps tokens in memory only; refresh, token expiry, or browser restart requires signing in again. There is no refresh token or persistent browser session in V1.
 
@@ -137,10 +137,10 @@ The API uses one operator account. Store `API_OPERATOR_USERNAME`, `API_OPERATOR_
 2. Sign tokens with a high-entropy server-only secret using a fixed algorithm; verify signature, issuer, audience, subject, and expiry. Keep tokens short-lived and rotate the signing secret through managed configuration if it is exposed.
 3. Ensure unauthenticated callers receive `401`, invalid credentials are reported generically, and unavailable server configuration fails closed with `503`. Test missing, malformed, expired, tampered, and wrong-subject tokens.
 4. Protect destructive and state-changing routes at the API boundary: create, pause, resume, cancel, retry, consolidate, finding status updates, and delete. Protect reads as well unless an explicit public-data policy is approved.
-5. Restrict production CORS to the exact origin `https://console.jouledynamics.me`, required methods, and required headers (including `Authorization` and `Content-Type` as needed). Do not combine wildcard origins with credentials. Allow unauthenticated browser preflight `OPTIONS` responses, but require valid authorization on the actual API request.
+5. Restrict production CORS to the exact origin `https://console.jouledynamics.me`, required methods, and required headers (including `Authorization` and `Content-Type` as needed). Do not combine wildcard origins with credentials. Allow unauthenticated browser preflight `OPTIONS` responses, but require valid authorization on the actual API request. The allowlist is controlled by the `API_CORS_ORIGINS` environment variable; a live preflight on 20 Dec 2026 showed `http://localhost:5173` was also allowed in production, so narrowing the Render value to exactly `https://console.jouledynamics.me` is an outstanding operator action for John.
 6. Configure a separate, explicit development/test allowlist if needed. Do not allow arbitrary Vercel preview deployment origins to access production credentials or data.
 7. Keep the password hash and token signing secret in Render's managed secret configuration. Never put them in Vite `VITE_*` variables, frontend source, client bundles, commits, or logs.
-8. Use HTTPS. Keep access tokens in JavaScript memory only, never local/session storage; do not log bearer tokens or sensitive finding payloads. Expect a sign-in after a page reload or 15-minute token expiry.
+8. Use HTTPS. Keep access tokens in JavaScript memory only, never local/session storage; do not log bearer tokens or sensitive finding payloads. Expect a sign-in after a page reload or 60-minute token expiry.
 9. Rate-limit login attempts through Redis and return actionable but non-sensitive error messages. Use a strong unique operator password and rotate it by replacing its hash.
 10. Do not expose the operator credentials as a shared API key or use them from automation. If trusted service clients are later needed, define a distinct server-to-server credential and authorization scheme.
 11. Persist server-side action audit records in Postgres for one year, recording operator identity, operation, target crawl/finding, timestamp, and outcome while excluding credentials and sensitive token contents. No user-facing action-history endpoint is included in V1.
@@ -152,7 +152,7 @@ If the API's existing deployment cannot securely validate tokens or maintain an 
 
 ## 6. Design System & UI
 
-**Component Library**: Fluent UI v9
+**Component Library**: none — React + TypeScript with lucide-react icons and the console's own styles. (An earlier revision of this plan named Fluent UI v9; the console has no `@fluentui/*` dependency.)
 
 Use a professional, calm operations-console style aligned with Joule Dynamics branding. Favor clear page hierarchy, dense but readable data tables, status badges with text labels, progress indicators, accessible forms, and predictable detail tabs.
 
@@ -170,12 +170,12 @@ Use a professional, calm operations-console style aligned with Joule Dynamics br
 
 - Do not use timed browser polling for crawl or result updates. Keep ordinary REST requests for initial page loads, filtering/pagination, user-triggered refreshes, and re-synchronization after SSE reconnect gaps.
 - Establish one authenticated SSE stream for the dashboard and active crawl detail; use an optional crawl filter for detail. Events cover lifecycle/progress, page and finding availability, telemetry/DLQ changes, and action outcomes.
-- The API stream is `GET /api/events`; it requires a bearer token and accepts optional `crawl_id` and `Last-Event-ID`. An initial `ready` event supplies a high-water cursor before the client fetches its REST snapshot, avoiding a snapshot-to-stream race.
-- Current notification types are `crawl.created`, `crawl.deleted`, `crawl.status_changed`, `crawl.tasks_retried`, `crawl.completed`, `page.available`, `finding.status_changed`, `telemetry.updated`, `dlq.updated`, and `action.outcome`. Events carry minimal invalidation/action metadata, not full crawl data. `resync_required` instructs the client to reload the snapshot; `stream_error` indicates a retryable stream failure.
+- The API stream is `GET /api/events`; it requires a bearer token and accepts an optional `crawl_id` query parameter and replay via the `Last-Event-ID` header (header only — not a query parameter — for the main stream; preview events also accept `last_event_id` as a query parameter). An initial `ready` event supplies a high-water cursor before the client fetches its REST snapshot, avoiding a snapshot-to-stream race.
+- Current notification types are `crawl.created`, `crawl.deleted`, `crawl.status_changed`, `crawl.tasks_retried`, `crawl.completed`, `crawl.progress`, `page.available`, `finding.available`, `finding.status_changed`, `telemetry.updated`, `dlq.updated`, and `action.outcome`. Events carry minimal invalidation/action metadata, not full crawl data. `resync_required` instructs the client to reload the snapshot; `stream_error` indicates a retryable stream failure.
 - Send durable, minimal change notifications rather than full data snapshots. On a relevant event, refetch only affected REST resource(s), avoid overlapping duplicate fetches, and show last event/refresh time.
 - Give each event a stable ID and support `Last-Event-ID` replay. If an event cursor is no longer retained, emit `resync_required` and refetch the current snapshot before resuming.
 - Store event records transactionally in Postgres alongside the state change, use Postgres LISTEN/NOTIFY to wake SSE connections, and retain replayable events for 30 days.
-- Use keepalive heartbeats, client reconnect/backoff, clean stream cancellation on logout/navigation, and clear connection/error states. There is no timer-polling fallback.
+- Use keepalive heartbeats, client reconnect/backoff, clean stream cancellation on logout/navigation, and clear connection/error states. Timed polling is not the primary live-update mechanism; since Phase 2 the console polls as a fallback only while the SSE stream is down (crawl detail every 10 s while the crawl is active, crawls list every 15 s), and re-fetches REST snapshots on reconnect.
 - SSE is a browser delivery mechanism only. Preserve Redis consumer groups, blocking stream reads, and the janitor's internal recovery loop.
 
 ### Quality attributes
@@ -204,7 +204,7 @@ Implementation proceeds incrementally. Phase 1 authentication, audit, and SSE wo
 2. [x] Restrict CORS to configured exact origins and allow only the required methods/headers.
 3. [x] Add Postgres mutation audit records with one-year cleanup and transactional event/outbox rows with 30-day replay cleanup.
 4. [x] Add the authenticated SSE endpoint, `Last-Event-ID` replay, `ready`/`resync_required` events, and Postgres `LISTEN/NOTIFY` wake-ups. Move persistence `XACK` after commit and add durable message deduplication.
-5. [x] Complete local regression/security tests: full suite passes (184 tests); `compileall` and `git diff --check` pass; the currently configured PostgreSQL URL passes a `SELECT 1` and `LISTEN/NOTIFY` smoke test.
+5. [x] Complete local regression/security tests: full suite passes (232 test functions counted on 20 Dec 2026 on the `phase-2-fixes-backend` branch; an earlier count of 184 is stale); `compileall` and `git diff --check` pass; the currently configured PostgreSQL URL passes a `SELECT 1` and `LISTEN/NOTIFY` smoke test.
 6. [ ] Confirm the production `DATABASE_LISTEN_URL` is direct/session mode, verify deployed schema readiness and SSE replay against it, and exercise the deployed API.
 7. [ ] Configure the operator username, password hash, signing secret, and Render settings; deploy the secured API and verify login, authenticated production requests, and console-origin preflight. Do not connect production mutation controls before this passes.
 
@@ -213,7 +213,7 @@ Implementation proceeds incrementally. Phase 1 authentication, audit, and SSE wo
 1. Create a dedicated repository and Vercel project; configure independent build, preview, and production environments.
 2. Implement the API username/password login, in-memory token handling, logout, protected routes, re-login after token expiry/reload, and safe unauthorized/error handling.
 3. Generate or maintain typed client models from OpenAPI; implement list/create/detail, lifecycle actions, authenticated SSE notifications with REST resynchronization, telemetry/DLQ, pages/findings, summary, graph, and exports.
-4. Apply Fluent UI v9 and Joule Dynamics visual identity; add accessible confirmation and error states.
+4. Apply the Joule Dynamics visual identity; add accessible confirmation and error states.
 5. Keep the production API URL in documented Vercel environment configuration. Do not configure or deploy operator passwords, password hashes, or token signing secrets to the frontend.
 
 ### Phase 3 — Test and security acceptance
@@ -234,7 +234,7 @@ Implementation proceeds incrementally. Phase 1 authentication, audit, and SSE wo
 4. In Namecheap, open the domain's Advanced DNS settings. Add the record(s) Vercel requests, normally a CNAME for host `console` with the exact target shown by Vercel; add any requested TXT ownership-verification record with the exact host/value Vercel provides. If Vercel explicitly instructs use of a different record type, follow the current Vercel instruction instead.
 5. Remove or resolve conflicting records for the `console` host before adding the requested record. Do not alter the existing `www` or apex records that serve the current Joule Dynamics website.
 6. Wait for DNS propagation and Vercel verification; confirm Vercel provisions HTTPS/TLS. Test `https://console.jouledynamics.me` and SPA deep-link refreshes, sign-in callback routes, and logout.
-7. Configure the API CORS production allowlist to exactly `https://console.jouledynamics.me` (no path or trailing slash), alongside the required headers/methods.
+7. Configure the API CORS production allowlist to exactly `https://console.jouledynamics.me` (no path or trailing slash), alongside the required headers/methods. This is done by setting `API_CORS_ORIGINS` to that single origin in the Render environment; a live preflight on 20 Dec 2026 showed `http://localhost:5173` was also allowed, so this step is still outstanding.
 8. Verify authenticated and unauthorized API calls from the deployed console in a real browser. Confirm Vercel's assigned DNS value and actual deployed CORS behavior rather than relying solely on configuration files.
 9. Add a link to the console from `www.jouledynamics.me` after the console and API security gates pass. Announce operator use only after smoke tests and rollback readiness are complete.
 
@@ -247,7 +247,7 @@ V1 is acceptable for production release only when all of the following hold:
 3. The authorized operator can sign in, view and filter/paginate crawls, create a crawl with defaults or advanced options, and inspect accurate status/progress.
 4. Pause, resume, cancel, retry failed tasks, consolidate, and delete invoke the correct API operations and report server outcomes. Delete is explicitly confirmed and clearly identified as a cascading purge.
 5. Telemetry, DLQ, page and finding views, finding-status updates, summary, graph, and JSON/Markdown exports work against live API responses.
-6. No timed browser polling is used for live crawl/result updates. Authenticated SSE covers crawl progress, result availability, telemetry/DLQ changes, and action outcomes; reconnection replays by event ID or emits `resync_required`, after which the UI fetches a current REST snapshot.
+6. No timed browser polling is the primary live-update mechanism for crawl/result updates. Authenticated SSE covers crawl progress, result availability, telemetry/DLQ changes, and action outcomes; reconnection replays by event ID or emits `resync_required`, after which the UI fetches a current REST snapshot. (Polling exists only as a fallback while the SSE stream is down; see §7.)
 7. API CORS allows the exact console production origin and required headers while rejecting unapproved origins; authorization remains effective independently of CORS.
 8. No API secret, password hash, token signing secret, or operator password is present in the frontend bundle, repository, or browser logs.
 9. Empty/error/loading states, keyboard access, responsive layouts, and API validation errors are handled clearly.
@@ -257,14 +257,14 @@ V1 is acceptable for production release only when all of the following hold:
 
 ### Resolved
 
-1. **Identity:** FastAPI-managed single-operator username/password login; scrypt password hash stored in managed configuration; signed 15-minute HS256 bearer tokens; memory-only frontend token storage and re-login after reload/expiry.
+1. **Identity:** FastAPI-managed single-operator username/password login; scrypt password hash stored in managed configuration; signed 60-minute HS256 bearer tokens; memory-only frontend token storage and re-login after reload/expiry.
 2. **Authorization:** all API reads and mutations require the configured operator bearer token; no anonymous API access.
 3. **API ownership:** the project owner can modify this API repository and deploy/configure its Render service.
 4. **Action audit retention:** persist server-side action records in Postgres for one year; do not expose an action-history UI/API in V1.
 5. **Preview deployments:** use a test API environment; no production crawl data or operator credentials.
 6. **Live browser updates:** replace all timed browser polling with one authenticated SSE event stream, optionally filtered by crawl. Use durable Postgres event records and LISTEN/NOTIFY; 30-day event replay, stable IDs, and `resync_required` on expired cursors. Events are notifications; fetch the latest REST representation after each relevant event.
 7. **SSE scope:** browser updates only. Preserve internal Redis stream consumers and janitor reads.
-8. **Frontend defaults:** React + TypeScript with Fluent UI v9.
+8. **Frontend defaults:** React + TypeScript (no Fluent UI — the console has no `@fluentui/*` dependency).
 9. **Trusted integrations:** none are currently active. Do not reuse the operator password for future automation; design separate service credentials if integrations are added.
 
 ### Remaining

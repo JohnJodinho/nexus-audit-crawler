@@ -77,6 +77,7 @@ class Page(Base):
 
     # Blob pointers & metadata (Appwrite Storage)
     markdown_file_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    html_file_id: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     markdown_byte_size: Mapped[int] = mapped_column(Integer, default=0)
     markdown_token_count: Mapped[int] = mapped_column(Integer, default=0)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

@@ -35,6 +35,7 @@ async def consolidate_crawl(
     session: AsyncSession,
     crawl_uuid: uuid.UUID,
     crawl_id: str,
+    redis=None,
 ) -> Dict[str, Any]:
     """
     Execute site-wide audit consolidation and finalize the crawl record.
@@ -47,6 +48,11 @@ async def consolidate_crawl(
         UUID primary key of the Crawl record.
     crawl_id:
         String namespace identifier (e.g. 'setia-01').
+    redis:
+        Optional Redis client. When given, the completion events are also
+        published to the Redis pub/sub wakeup channels so live SSE streams
+        deliver them immediately; without it only the Postgres NOTIFY fires,
+        which does not reach listeners behind a transaction pooler.
 
     Returns
     -------
@@ -184,6 +190,7 @@ async def consolidate_crawl(
     crawl_row_res = await session.execute(select(Crawl).where(Crawl.id == crawl_uuid))
     crawl_obj = crawl_row_res.scalar_one_or_none()
     if crawl_obj:
+        previous_status = crawl_obj.status
         existing_config = crawl_obj.config or {}
         existing_config["consolidation"] = consolidation_report
 
@@ -198,6 +205,26 @@ async def consolidate_crawl(
                 config=existing_config,
             )
         )
+        # The terminal state is spelled "finished" everywhere (DB, status
+        # endpoint, list/detail responses). Emit both the status transition
+        # the console listens for and the completion event; previously only
+        # crawl.completed was emitted and only via Postgres NOTIFY, so a
+        # console relying on status_changed / Redis wakeups never learned
+        # the crawl had finished (live bug, 20 Dec 2026).
+        await append_crawl_event(
+            session,
+            crawl_uuid,
+            "crawl.status_changed",
+            {
+                "crawl_id": crawl_id,
+                "from": previous_status,
+                "to": "finished",
+                "status": "finished",
+                "pages_processed": pages_processed,
+                "pages_failed": pages_failed,
+            },
+            redis=redis,
+        )
         await append_crawl_event(
             session,
             crawl_uuid,
@@ -208,6 +235,7 @@ async def consolidate_crawl(
                 "pages_processed": pages_processed,
                 "pages_failed": pages_failed,
             },
+            redis=redis,
         )
         await session.commit()
 

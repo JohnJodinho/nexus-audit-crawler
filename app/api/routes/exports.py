@@ -205,13 +205,40 @@ async def _build_archive(selection: SelectionResult, request: dict[str, Any], jo
 async def _finish_export(job: ExportJob, archive_bytes: bytes, manifest: dict[str, Any]) -> None:
     job.status = "completed_with_errors" if manifest["unavailable_content"] else "completed"
     job.result = manifest
-    job.archive_file_id = await storage_client.upload_bytes(
+    archive_file_id = await storage_client.upload_bytes(
         _export_file_id(job.id),
         f"{job.id}.zip",
         archive_bytes,
         "application/zip",
-    ) or None
+    )
+    if not archive_file_id:
+        # A completed export without an archive is a silent data loss (P0-2):
+        # the download endpoint would 404 on a "completed" job. Fail loudly
+        # instead so the job is retried/reported, never marked complete.
+        job.status = "failed"
+        job.error_code = "EXPORT_FAILED"
+        job.error_message = (
+            "Export archive upload returned no file ID "
+            "(storage unconfigured or upload failed)."
+        )
+        raise RuntimeError(
+            "Export archive upload returned no file ID "
+            "(storage unconfigured or upload failed)."
+        )
+    job.archive_file_id = archive_file_id
     job.completed_at = datetime.datetime.now(datetime.UTC)
+
+
+def _reject_reserved_export_id(export_id: str) -> None:
+    """Guard the ``{export_id}`` routes against the ``previews`` namespace.
+
+    ``/exports/previews/{preview_id}`` and ``/exports/{export_id}`` overlap
+    textually; preview routes win today only because of definition order
+    (P2-5). This guard makes the separation hold regardless of order: the
+    literal segment ``previews`` can never be treated as an export ID.
+    """
+    if export_id == "previews":
+        raise HTTPException(status_code=404, detail="Export job not found.")
 
 
 async def _validate_export_request(crawl: Crawl, payload: ExportRequest) -> None:
@@ -383,6 +410,7 @@ async def create_export(crawl_id: str, payload: ExportRequest, db: AsyncSession 
 
 @router.get("/{crawl_id}/exports/{export_id}/download")
 async def download_export(crawl_id: str, export_id: str, db: AsyncSession = Depends(get_db)):
+    _reject_reserved_export_id(export_id)
     response = await get_export(crawl_id, export_id, db)
     if response.status not in {"completed", "completed_with_errors"}:
         raise HTTPException(status_code=409, detail="Export is not ready for download.")
@@ -433,7 +461,7 @@ async def get_preview(crawl_id: str, preview_id: str, db: AsyncSession = Depends
     )
 
 
-@router.get("/{crawl_id}/exports/previews/{preview_id}/events")
+@router.get("/{crawl_id}/exports/previews/{preview_id}/events", responses={200: {"description": "Server-sent events stream for the preview job.", "content": {"text/event-stream": {"schema": {"type": "string"}}}}})
 async def preview_events(
     crawl_id: str,
     preview_id: str,
@@ -515,6 +543,7 @@ async def _cancel_job(
 
 @router.post("/{crawl_id}/exports/{export_id}/cancel", response_model=JobResponse)
 async def cancel_export(crawl_id: str, export_id: str, db: AsyncSession = Depends(get_db)):
+    _reject_reserved_export_id(export_id)
     return await _cancel_job(export_id, crawl_id, db, ExportJob)
 
 
@@ -525,6 +554,7 @@ async def cancel_preview(crawl_id: str, preview_id: str, db: AsyncSession = Depe
 
 @router.get("/{crawl_id}/exports/{export_id}", response_model=ExportStatusResponse)
 async def get_export(crawl_id: str, export_id: str, db: AsyncSession = Depends(get_db)):
+    _reject_reserved_export_id(export_id)
     job = (
         await db.execute(
             select(ExportJob).where(

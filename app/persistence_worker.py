@@ -74,17 +74,24 @@ async def process_result_message(
     crawl_id: str,
     message_id: str,
     payload: Dict[str, Any],
-) -> None:
+) -> list[str]:
     """
     Process a single scraped page result message.
 
     Uploads Markdown to Appwrite Storage, then writes metadata and child contacts
     to Postgres in a single atomic transaction.
+
+    Raises on any Appwrite upload failure so the Redis message is not XACKed
+    and will be retried; a page is never persisted with ``markdown_file_id``
+    empty as a success (Phase 1 finding P0-1).
+
+    Returns the IDs of the audit findings written for the page (empty when
+    none), so the caller can emit ``finding.available`` SSE events.
     """
     raw_url: str = payload.get("url", "")
     if not raw_url:
         log.warning("[PERSIST] Result missing 'url'; skipping.")
-        return
+        return []
 
     canonical = canonicalize_url(raw_url)
     fingerprint = get_fingerprint(canonical)
@@ -109,9 +116,17 @@ async def process_result_message(
                 fingerprint=fingerprint,
                 markdown_text=raw_markdown,
             )
+            if not markdown_file_id:
+                # Appwrite returns "" when unconfigured; an empty pointer
+                # must never be persisted as a success (P0-1).
+                raise RuntimeError(
+                    "Appwrite markdown upload returned no file ID "
+                    "(storage unconfigured or upload failed)."
+                )
         except Exception as storage_exc:
             log.error("[PERSIST] Storage upload failed for %s: %s", canonical, storage_exc)
-            # Re-raise so the message is not XACKed and will be retried
+            # Re-raise so the message is not XACKed and will be retried.
+            raise
     if raw_html:
         try:
             html_file_id = await storage_client.upload_html(
@@ -119,8 +134,15 @@ async def process_result_message(
                 fingerprint=fingerprint,
                 html_text=raw_html,
             )
+            if not html_file_id:
+                raise RuntimeError(
+                    "Appwrite HTML upload returned no file ID "
+                    "(storage unconfigured or upload failed)."
+                )
         except Exception as storage_exc:
             log.error("[PERSIST] HTML storage upload failed for %s: %s", canonical, storage_exc)
+            # Re-raise so the message is not XACKed and will be retried.
+            raise
     # 2. Parse JSON states and audit metadata
     json_state = payload.get("json_state")
     if isinstance(json_state, str):
@@ -147,6 +169,11 @@ async def process_result_message(
                     suffix="xhr",
                     data=xhr_payloads,
                 )
+                if not xhr_file_id:
+                    raise RuntimeError(
+                        "Appwrite XHR offload returned no file ID "
+                        "(storage unconfigured or upload failed)."
+                    )
                 xhr_payloads = [
                     {
                         "_appwrite_file_id": xhr_file_id,
@@ -155,7 +182,9 @@ async def process_result_message(
                     }
                 ]
         except Exception as exc:
-            log.warning("[PERSIST] Failed to offload oversized XHR to Appwrite: %s", exc)
+            log.error("[PERSIST] Failed to offload oversized XHR to Appwrite: %s", exc)
+            # Re-raise so the message is not XACKed and will be retried.
+            raise
 
     hydration_state = payload.get("hydration_state")
     if isinstance(hydration_state, str):
@@ -175,13 +204,20 @@ async def process_result_message(
                     suffix="hydration",
                     data=hydration_state,
                 )
+                if not hyd_file_id:
+                    raise RuntimeError(
+                        "Appwrite hydration offload returned no file ID "
+                        "(storage unconfigured or upload failed)."
+                    )
                 hydration_state = {
                     "_appwrite_file_id": hyd_file_id,
                     "_byte_size": hyd_bytes_len,
                     "offloaded": True,
                 }
         except Exception as exc:
-            log.warning("[PERSIST] Failed to offload oversized hydration to Appwrite: %s", exc)
+            log.error("[PERSIST] Failed to offload oversized hydration to Appwrite: %s", exc)
+            # Re-raise so the message is not XACKed and will be retried.
+            raise
 
     extraction_methods = payload.get("extraction_methods", [])
     if isinstance(extraction_methods, str):
@@ -223,6 +259,7 @@ async def process_result_message(
         status_code=int(payload.get("status_code", 200)),
         extraction_methods=extraction_methods,
         markdown_file_id=markdown_file_id,
+        html_file_id=html_file_id,
         markdown_byte_size=markdown_bytes,
         markdown_token_count=markdown_tokens,
         summary=payload.get("summary"),
@@ -238,6 +275,7 @@ async def process_result_message(
             "status_code": int(payload.get("status_code", 200)),
             "extraction_methods": extraction_methods,
             "markdown_file_id": markdown_file_id,
+            "html_file_id": html_file_id,
             "markdown_byte_size": markdown_bytes,
             "markdown_token_count": markdown_tokens,
             "json_state": json_state,
@@ -349,6 +387,7 @@ async def process_result_message(
         len(emails),
         len(phones),
     )
+    return [finding["id"] for finding in findings_to_write]
 
 
 async def persistence_loop(

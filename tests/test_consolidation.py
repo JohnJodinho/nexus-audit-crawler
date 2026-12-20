@@ -88,8 +88,10 @@ async def test_consolidate_crawl_full_rollup():
         mock_links_res,      # page_links anchor links
         mock_crawl_res,      # select Crawl
         MagicMock(),         # update Crawl
-        MagicMock(),         # insert API event
-        MagicMock(),         # pg_notify wake-up
+        MagicMock(),         # insert crawl.status_changed event
+        MagicMock(),         # pg_notify wake-up (status_changed)
+        MagicMock(),         # insert crawl.completed event
+        MagicMock(),         # pg_notify wake-up (completed)
     ]
 
     # Execute consolidation

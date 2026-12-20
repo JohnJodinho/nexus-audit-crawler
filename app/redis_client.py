@@ -11,10 +11,30 @@ so that multiple simultaneous crawl runs never share state.
 from __future__ import annotations
 
 from typing import Optional
+from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
 
 from app.config import settings
+
+
+def redacted_redis_url(url: str | None = None) -> str:
+    """Return a Redis URL safe for logs: scheme/host/port only, no credentials.
+
+    The live URL carries a password (``rediss://:<password>@<host>:6379/0``);
+    logging it verbatim leaks the credential into worker logs and the
+    ``crawl-logs-*`` GitHub Actions artifacts (Phase 1 finding N1).
+    """
+    raw = url if url is not None else settings.REDIS_URL
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return "<unparseable-redis-url>"
+    host = parsed.hostname or "<unknown-host>"
+    port = f":{parsed.port}" if parsed.port else ""
+    scheme = parsed.scheme or "redis"
+    return f"{scheme}://{host}{port}"
+
 
 # ---------------------------------------------------------------------------
 # Crawl-scoped key functions

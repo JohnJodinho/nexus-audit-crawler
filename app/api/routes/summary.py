@@ -12,7 +12,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, resolve_crawl_uuid
-from app.api.schemas import AuditFindingResponse, CrawlSummaryResponse
+from app.api.finding_response import fetch_page_urls, finding_response
+from app.api.schemas import CrawlSummaryResponse
 from app.models.schema import AuditFinding, Crawl, Page
 
 router = APIRouter()
@@ -96,6 +97,8 @@ async def get_crawl_summary(
     top_res = await db.execute(top_stmt)
     top_findings = top_res.scalars().all()
 
+    top_page_urls = await fetch_page_urls(db, [f.page_id for f in top_findings])
+
     return CrawlSummaryResponse(
         crawl_id=crawl_id,
         target_url=crawl.target_url,
@@ -104,22 +107,5 @@ async def get_crawl_summary(
         pages_with_issues=pages_with_issues,
         finding_counts_by_category=by_category,
         finding_counts_by_severity=by_severity,
-        top_findings=[
-            AuditFindingResponse(
-                id=f.id,
-                rule_id=f.rule_id,
-                crawl_id=str(f.crawl_id),
-                page_id=f.page_id,
-                url=f.url,
-                category=f.category,
-                severity=f.severity,
-                canvas_zone=f.canvas_zone,
-                explanation=f.explanation,
-                evidence=f.evidence or {},
-                remediation=f.remediation,
-                status=f.status,
-                detected_at=f.detected_at,
-            )
-            for f in top_findings
-        ],
+        top_findings=[finding_response(f, top_page_urls) for f in top_findings],
     )

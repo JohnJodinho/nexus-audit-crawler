@@ -85,6 +85,12 @@ async def get_crawl_telemetry(
         total_dropped=total_dropped,
         dropped_reasons=reasons,
         recent_events=recent_events,
+        total_dropped_links=total_dropped,
+        reason_counts=reasons,
+        reasons=reasons,
+        events=recent_events,
+        count=total_dropped,
+        total=total_dropped,
     )
 
 
@@ -136,4 +142,6 @@ async def get_crawl_dlq(
         crawl_id=crawl_id,
         total_failed_tasks=total_dlq,
         items=items,
+        count=total_dlq,
+        total=total_dlq,
     )

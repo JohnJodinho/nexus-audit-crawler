@@ -14,8 +14,8 @@ from typing import Optional
 from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import desc, func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from sqlalchemy import Text, cast, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, get_redis, resolve_crawl_uuid
@@ -36,16 +36,15 @@ from app.api.url_patterns import (
 from app.models.schema import (
     AuditFinding,
     Crawl,
-    DeadLetterTask,
-    DroppedTelemetry,
+    ExportJob,
     Page,
-    PageContact,
 )
 from app.orchestrator import publish_seed_url
 from app.redis_client import (
     ensure_consumer_group,
     ensure_persist_consumer_groups,
 )
+from app.storage.appwrite_client import storage_client
 from app.utils.flush_state import flush_crawl
 from app.utils.github import dispatch_github_crawler
 from app.utils.utilities import canonicalize_url, get_fingerprint
@@ -152,12 +151,17 @@ async def list_crawls(
 @router.post("", response_model=CrawlCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_crawl(
     payload: CrawlCreateRequest,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     redis: aioredis.Redis = Depends(get_redis),
 ):
     """
     Trigger a new deterministic audit crawl.
     Guarantees end-to-end idempotency via distributed Redis seed locks and active crawl checks.
+
+    A duplicate request for an already-active crawl returns HTTP 200 with
+    ``is_duplicate=true`` (not 201): the crawl already exists, nothing new
+    was created.
     """
     raw_url = str(payload.url).strip()
     if not raw_url.startswith(("http://", "https://")):
@@ -224,6 +228,7 @@ async def create_crawl(
             existing_id_alias,
             existing_active_crawl.status,
         )
+        response.status_code = status.HTTP_200_OK
         return CrawlCreateResponse(
             crawl_id=existing_id_alias,
             status=existing_active_crawl.status,
@@ -239,6 +244,7 @@ async def create_crawl(
     if not acquired:
         active_val = await redis.get(lock_key)
         log.warning("[DEDUP] Concurrent crawl initialization locked for %s: %s", canonical, active_val)
+        response.status_code = status.HTTP_200_OK
         return CrawlCreateResponse(
             crawl_id=str(active_val or crawl_id_str),
             status="queued",
@@ -270,6 +276,7 @@ async def create_crawl(
         crawl_uuid,
         "crawl.created",
         {"crawl_id": crawl_id_str, "status": "queued"},
+        redis=redis,
     )
     await db.commit()
 
@@ -346,7 +353,7 @@ async def get_crawl(
             workers_done = bool(await redis.get(f"crawl:{crawl_id}:control:workers_done"))
             if workers_done and (crawl.pages_processed or 0) > 0:
                 from app.consolidation import consolidate_crawl
-                await consolidate_crawl(db, crawl_uuid, crawl_id)
+                await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
                 res = await db.execute(stmt)
                 crawl = res.scalar_one_or_none()
         except Exception:
@@ -383,8 +390,16 @@ async def delete_crawl(
     redis: aioredis.Redis = Depends(get_redis),
 ):
     """
-    Purge a crawl job and perform cascading deletion across all DB records,
-    Redis stream keys, and Appwrite storage assets.
+    Delete a crawl job and its DB records and Redis keys, and purge its
+    Appwrite blobs that no surviving crawl or export still references.
+
+    Markdown file IDs are content-addressed and shared across crawls (612
+    pages referenced only 320 distinct IDs live), so a blob is deleted only
+    when no surviving page or export job references it; shared blobs are
+    kept. HTML blobs are purged by the ``pages.html_file_id`` column (added
+    in migration 2; rows predating it fall back to ``metadata.html_file_id``).
+    XHR/hydration offload blobs are purged by their ``_appwrite_file_id``
+    pointers. A blob whose delete fails is logged and reported, not hidden.
     """
     crawl_uuid = resolve_crawl_uuid(crawl_id)
     stmt = select(Crawl).where(Crawl.id == crawl_uuid)
@@ -399,32 +414,135 @@ async def delete_crawl(
 
     prev_status = crawl.status
 
-    # 1. Cascade delete all DB children
-    await db.execute(select(Page).where(Page.crawl_id == crawl_uuid))
+    # 1. Collect this crawl's blob pointers BEFORE the ORM cascade deletes
+    #    the rows (and record which ones survive via other crawls/exports).
+    pages_res = await db.execute(select(Page).where(Page.crawl_id == crawl_uuid))
+    doomed_pages = pages_res.scalars().all()
+    blob_ids: set[str] = set()
+    for page in doomed_pages:
+        for file_id in (
+            page.markdown_file_id,
+            getattr(page, "html_file_id", None),
+            (page.metadata_ or {}).get("html_file_id"),
+            page.screenshot_file_id,
+        ):
+            if file_id:
+                blob_ids.add(file_id)
+        for state in (page.xhr_payloads, page.hydration_state):
+            if isinstance(state, dict) and state.get("_appwrite_file_id"):
+                blob_ids.add(state["_appwrite_file_id"])
+            elif isinstance(state, list):
+                for item in state:
+                    if isinstance(item, dict) and item.get("_appwrite_file_id"):
+                        blob_ids.add(item["_appwrite_file_id"])
+    exports_res = await db.execute(select(ExportJob).where(ExportJob.crawl_id == crawl_uuid))
+    doomed_exports = exports_res.scalars().all()
+    for job in doomed_exports:
+        if job.archive_file_id:
+            blob_ids.add(job.archive_file_id)
+
+    # 2. Cascade delete all DB children
     await append_crawl_event(
         db,
         crawl_uuid,
         "crawl.deleted",
         {"crawl_id": crawl_id, "previous_status": prev_status},
+        redis=redis,
     )
     # ORM cascade takes care of Page, AuditFinding, PageContact, DeadLetterTask, DroppedTelemetry
     await db.delete(crawl)
     await db.commit()
 
-    # 2. Flush all Redis keys scoped to this crawl ID
+    # 3. Flush all Redis keys scoped to this crawl ID
     await flush_crawl(crawl_id, redis=redis)
 
-    # 3. Clean up lock keys
+    # 4. Clean up lock keys
     seed_fp = get_fingerprint(canonicalize_url(crawl.target_url))
     await redis.delete(f"lock:crawl:seed:{seed_fp}")
 
-    log.info("[PURGE] Deleted crawl %s (%s) and purged Redis stream keys.", crawl_id, crawl_uuid)
+    # 5. Purge Appwrite blobs no surviving row references. A blob shared
+    #    with a surviving crawl/export is kept (refcount > 0).
+    purged: list[str] = []
+    retained: list[str] = []
+    failed: list[str] = []
+    for file_id in sorted(blob_ids):
+        surviving = (
+            await db.execute(
+                select(func.count(Page.id)).where(
+                    Page.markdown_file_id == file_id,
+                )
+            )
+        ).scalar_one()
+        if surviving == 0:
+            surviving += (
+                await db.execute(
+                    select(func.count(Page.id)).where(
+                        Page.html_file_id == file_id,
+                    )
+                )
+            ).scalar_one()
+        if surviving == 0:
+            surviving += (
+                await db.execute(
+                    select(func.count(Page.id)).where(
+                        Page.screenshot_file_id == file_id,
+                    )
+                )
+            ).scalar_one()
+        if surviving == 0:
+            surviving += (
+                await db.execute(
+                    select(func.count(ExportJob.id)).where(
+                        ExportJob.archive_file_id == file_id,
+                    )
+                )
+            ).scalar_one()
+        if surviving == 0:
+            # XHR/hydration offload pointers live inside JSONB, not in a
+            # column; check the serialised payloads of surviving pages.
+            surviving += (
+                await db.execute(
+                    select(func.count(Page.id)).where(
+                        or_(
+                            cast(Page.xhr_payloads, Text).like(f"%{file_id}%"),
+                            cast(Page.hydration_state, Text).like(f"%{file_id}%"),
+                        )
+                    )
+                )
+            ).scalar_one()
+        if surviving:
+            retained.append(file_id)
+            continue
+        try:
+            await storage_client.delete_file(file_id)
+            purged.append(file_id)
+        except Exception as exc:
+            log.error("[PURGE] Failed to delete Appwrite blob %s: %s", file_id, exc)
+            failed.append(file_id)
+
+    log.info(
+        "[PURGE] Deleted crawl %s (%s); purged %d Appwrite blob(s), retained %d shared, %d failed.",
+        crawl_id,
+        crawl_uuid,
+        len(purged),
+        len(retained),
+        len(failed),
+    )
 
     return CrawlControlResponse(
         crawl_id=crawl_id,
         action="deleted",
         previous_status=prev_status,
         current_status="deleted",
-        message=f"Crawl '{crawl_id}' and all associated pages, findings, telemetry, and Redis keys were permanently purged.",
-        details={"status": "purged"},
+        message=(
+            f"Crawl '{crawl_id}' and all associated pages, findings, telemetry, "
+            f"and Redis keys were permanently purged; {len(purged)} Appwrite blob(s) "
+            f"deleted, {len(retained)} shared blob(s) retained, {len(failed)} failed."
+        ),
+        details={
+            "status": "purged",
+            "blobs_purged": len(purged),
+            "blobs_retained_shared": len(retained),
+            "blobs_failed": len(failed),
+        },
     )

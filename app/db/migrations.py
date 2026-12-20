@@ -44,8 +44,30 @@ def _apply_baseline(connection: Connection) -> None:
     Base.metadata.create_all(connection)
 
 
+def _add_page_html_file_id(connection: Connection) -> None:
+    """Add ``pages.html_file_id`` so HTML blobs have a DB pointer.
+
+    HTML uploads were previously recorded only inside the ``metadata`` JSONB
+    blob, so a crawl delete could not join HTML blobs to pages and purge
+    them (Phase 1 findings P0-3/L5). The column is added only when missing,
+    and existing rows are backfilled from ``metadata ->> 'html_file_id'``.
+    """
+    from sqlalchemy import inspect
+
+    columns = {col["name"] for col in inspect(connection).get_columns("pages")}
+    if "html_file_id" not in columns:
+        connection.execute(text("ALTER TABLE pages ADD COLUMN html_file_id TEXT"))
+    connection.execute(
+        text(
+            "UPDATE pages SET html_file_id = metadata ->> 'html_file_id' "
+            "WHERE html_file_id IS NULL AND metadata ->> 'html_file_id' IS NOT NULL"
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
+    (2, "add_page_html_file_id", _add_page_html_file_id),
 )
 
 

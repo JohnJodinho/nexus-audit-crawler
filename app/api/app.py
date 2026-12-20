@@ -14,12 +14,21 @@ from contextlib import asynccontextmanager
 from typing import Dict
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.exc import SQLAlchemyError
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import NoResultFound, SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.auth import require_authenticated_principal
 from app.api.audit import write_action_audit
+from app.api.health_checks import (
+    cached_dependency_status,
+    dependencies_healthy,
+    ensure_core_dependencies,
+)
 from app.api.maintenance import run_api_retention_cleanup
+from app.api.rate_limit import RateLimitMiddleware
 from app.api.routes import (
     auth,
     control,
@@ -34,9 +43,11 @@ from app.api.routes import (
     summary,
     telemetry,
 )
+from app.api.schemas import ErrorDetail, ErrorResponse
 from app.config import settings
 from app.db.engine import close_engine
 from app.models.schema import Crawl, init_db
+from app.orchestrator import janitor_loop
 from app.persistence_worker import run_persistence_worker_for_crawl
 from app.redis_client import create_redis_pool
 from app.db.engine import get_db_session
@@ -46,6 +57,19 @@ log = logging.getLogger("audit_crawler.api")
 
 # Active persistence consumer tasks registry: crawl_id -> asyncio.Task
 _active_persistence_tasks: Dict[str, asyncio.Task] = {}
+
+# Active PEL janitor tasks registry: crawl_id -> asyncio.Task
+_janitor_tasks: Dict[str, asyncio.Task] = {}
+
+
+def _embedded_worker_enabled() -> bool:
+    """Single shared default for RUN_EMBEDDED_WORKER (Phase 1 finding P1-8).
+
+    The lifespan and ``/health`` previously defaulted this flag differently
+    ("true" vs "false"), so an unset variable ran the worker while health
+    reported it off. Both now read this one default: true.
+    """
+    return os.getenv("RUN_EMBEDDED_WORKER", "true").lower() in ("true", "1", "yes")
 
 
 def _is_auditable_mutation(request: Request, principal: object | None) -> bool:
@@ -123,19 +147,71 @@ async def run_multitenant_persistence_manager():
         await redis.aclose()
 
 
+async def run_multitenant_janitor_manager():
+    """
+    Background manager attaching a PEL janitor to every active crawl.
+
+    The janitor reclaims Redis stream entries left idle by dead workers
+    (PEL timeout) and triggers consolidation once a crawl drains. It was
+    previously only reachable via the ``--janitor`` CLI flag, so in the
+    deployed API stale PEL entries were never reclaimed (Phase 1 P1-4).
+    One janitor task runs per active crawl; finished tasks are pruned and
+    re-spawned if the crawl becomes active again.
+    """
+    log.info("[JANITOR_MANAGER] Starting multi-tenant PEL janitor manager...")
+    redis = create_redis_pool()
+
+    try:
+        while True:
+            try:
+                async with get_db_session() as session:
+                    stmt = select(Crawl).where(Crawl.status.in_(["queued", "running", "paused"]))
+                    res = await session.execute(stmt)
+                    for c in res.scalars().all():
+                        cid = (c.config or {}).get("crawl_id") or str(c.id)
+                        existing = _janitor_tasks.get(cid)
+                        if existing is None or existing.done():
+                            log.info("[JANITOR_MANAGER] Attaching PEL janitor for crawl: %s", cid)
+                            _janitor_tasks[cid] = asyncio.create_task(janitor_loop(redis, cid))
+
+                done_cids = [cid for cid, t in _janitor_tasks.items() if t.done()]
+                for cid in done_cids:
+                    _janitor_tasks.pop(cid, None)
+
+            except Exception as loop_err:
+                log.debug("[JANITOR_MANAGER] Discovery loop error: %s", loop_err)
+
+            await asyncio.sleep(60.0)
+
+    except asyncio.CancelledError:
+        log.info("[JANITOR_MANAGER] Manager received cancel signal.")
+        for task in _janitor_tasks.values():
+            if not task.done():
+                task.cancel()
+    finally:
+        await redis.aclose()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager to initialize DB schema and dispose engine on shutdown."""
     # 1. Initialize database tables
     await init_db()
 
-    # 2. Start multi-tenant persistence manager
+    # 2. Fail startup unless every core dependency is alive. A backend that
+    #    boots with a dead Redis/Supabase/Appwrite used to report healthy
+    #    while silently dropping work (Phase 1 L1/L10).
+    await ensure_core_dependencies()
+
+    # 3. Start multi-tenant persistence manager and PEL janitor
     manager_task: asyncio.Task | None = None
+    janitor_task: asyncio.Task | None = None
     retention_task = asyncio.create_task(run_api_retention_cleanup())
-    should_run_worker = os.getenv("RUN_EMBEDDED_WORKER", "true").lower() in ("true", "1", "yes")
+    should_run_worker = _embedded_worker_enabled()
 
     if should_run_worker:
         manager_task = asyncio.create_task(run_multitenant_persistence_manager())
+        janitor_task = asyncio.create_task(run_multitenant_janitor_manager())
 
     yield
 
@@ -147,6 +223,13 @@ async def lifespan(app: FastAPI):
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
+    if janitor_task and not janitor_task.done():
+        janitor_task.cancel()
+        try:
+            await asyncio.wait_for(janitor_task, timeout=5.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
     if not retention_task.done():
         retention_task.cancel()
         try:
@@ -155,6 +238,10 @@ async def lifespan(app: FastAPI):
             pass
 
     for task in _active_persistence_tasks.values():
+        if not task.done():
+            task.cancel()
+
+    for task in _janitor_tasks.values():
         if not task.done():
             task.cancel()
 
@@ -172,6 +259,40 @@ def create_app() -> FastAPI:
     )
     app.state.audit_action_writer = write_action_audit
 
+    # The SSE endpoints return a live text/event-stream, but FastAPI's
+    # generated schema merges the default application/json 200 response
+    # with the route's ``responses`` override (Phase 1 finding P1-1).
+    # Force the contract to the real media type for those paths.
+    _sse_paths = (
+        "/api/events",
+        "/api/crawls/{crawl_id}/events",
+        "/api/crawls/{crawl_id}/events/stream",
+        "/api/crawls/{crawl_id}/exports/previews/{preview_id}/events",
+    )
+    _default_openapi = app.openapi
+
+    def _custom_openapi():
+        schema = _default_openapi()
+        for sse_path in _sse_paths:
+            operations = schema.get("paths", {}).get(sse_path, {})
+            for operation in operations.values():
+                if not isinstance(operation, dict):
+                    continue
+                operation["responses"] = {
+                    "200": {
+                        "description": "Server-sent events stream.",
+                        "content": {
+                            "text/event-stream": {"schema": {"type": "string"}}
+                        },
+                    }
+                }
+        return schema
+
+    app.openapi = _custom_openapi
+
+    # Global per-IP rate limit for /api routes (login keeps its own limiter).
+    app.add_middleware(RateLimitMiddleware)
+
     # Browser access is limited to the configured console origins.
     app.add_middleware(
         CORSMiddleware,
@@ -180,6 +301,91 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Last-Event-ID"],
     )
+
+    def _error_body(request: Request, *, title: str, status_code: int, detail: str, code: str | None = None) -> JSONResponse:
+        """Render an RFC 7807 ErrorResponse. ``detail`` is kept so existing
+        clients that read ``detail`` keep working."""
+        errors = (
+            [ErrorDetail(code=code, message=detail)] if code else None
+        )
+        body = ErrorResponse(
+            title=title,
+            status=status_code,
+            detail=detail,
+            instance=request.url.path,
+            errors=errors,
+        )
+        return JSONResponse(status_code=status_code, content=body.model_dump(mode="json"))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+        detail = exc.detail
+        if isinstance(detail, dict):
+            # Preserve the structured detail verbatim: existing clients and
+            # tests read ``detail.code`` / ``detail.message`` for 422s, and
+            # the RFC 7807 envelope (type/title/status/errors) carries the
+            # same code alongside it.
+            code = str(detail.get("code")) if detail.get("code") else None
+            message = str(detail.get("message") or detail)
+            errors = (
+                [ErrorDetail(code=code, message=message)] if code else None
+            )
+            body = ErrorResponse(
+                title=f"HTTP {exc.status_code}",
+                status=exc.status_code,
+                detail=message,
+                instance=request.url.path,
+                errors=errors,
+            )
+            content = body.model_dump(mode="json")
+            content["detail"] = detail
+            return JSONResponse(status_code=exc.status_code, content=content)
+        return _error_body(
+            request,
+            title=f"HTTP {exc.status_code}",
+            status_code=exc.status_code,
+            detail=str(detail),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(request: Request, exc: RequestValidationError):
+        errors = [
+            ErrorDetail(
+                code="VALIDATION_ERROR",
+                message=f"{'.'.join(str(part) for part in err.get('loc', []))}: {err.get('msg')}",
+                field=".".join(str(part) for part in err.get("loc", []) if part != "body") or None,
+            )
+            for err in exc.errors()
+        ]
+        body = ErrorResponse(
+            title="Validation failed",
+            status=422,
+            detail="Request validation failed.",
+            instance=request.url.path,
+            errors=errors,
+        )
+        return JSONResponse(status_code=422, content=body.model_dump(mode="json"))
+
+    @app.exception_handler(NoResultFound)
+    async def _no_result_handler(request: Request, exc: NoResultFound):
+        return _error_body(
+            request,
+            title="Not Found",
+            status_code=404,
+            detail="The requested resource was not found.",
+            code="NOT_FOUND",
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception):
+        log.exception("Unhandled exception for %s %s", request.method, request.url.path)
+        return _error_body(
+            request,
+            title="Internal Server Error",
+            status_code=500,
+            detail="An unexpected error occurred.",
+            code="INTERNAL_ERROR",
+        )
 
     # Every crawl-data and action route shares the same API-side authorization.
     protected_router_options = {
@@ -243,14 +449,50 @@ def create_app() -> FastAPI:
         await write_request_audit(request, response.status_code)
         return response
 
+    async def _dependency_status(request: Request) -> dict[str, dict[str, str]]:
+        """Dependency status, via an app.state override when tests set one."""
+        checker = getattr(request.app.state, "dependency_checker", None)
+        if checker is not None:
+            return await checker()
+        return await cached_dependency_status()
+
     @app.get("/", tags=["Health"])
     @app.get("/health", tags=["Health"])
-    async def health_check():
+    async def health_check(request: Request):
+        """Liveness + per-dependency status.
+
+        Always HTTP 200 (this is the liveness signal): ``status`` is
+        ``healthy`` only when every core dependency is up, otherwise
+        ``degraded`` with per-dependency detail. Use ``/ready`` for a
+        readiness gate that fails closed.
+        """
+        dependencies = await _dependency_status(request)
+        healthy = dependencies_healthy(dependencies)
         return {
-            "status": "healthy",
+            "status": "healthy" if healthy else "degraded",
             "service": "nexus-audit-crawler-api",
             "version": "1.0.0",
-            "embedded_worker": os.getenv("RUN_EMBEDDED_WORKER", "false").lower() in ("true", "1", "yes"),
+            "embedded_worker": _embedded_worker_enabled(),
+            "dependencies": dependencies,
+        }
+
+    @app.get("/ready", tags=["Health"])
+    async def readiness_check(request: Request):
+        """Readiness gate: 200 only when every core dependency is up."""
+        dependencies = await _dependency_status(request)
+        if not dependencies_healthy(dependencies):
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "service": "nexus-audit-crawler-api",
+                    "dependencies": dependencies,
+                },
+            )
+        return {
+            "status": "ready",
+            "service": "nexus-audit-crawler-api",
+            "dependencies": dependencies,
         }
 
     return app

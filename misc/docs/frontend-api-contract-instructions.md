@@ -2,7 +2,10 @@
 
 This document contains frontend-only implementation instructions for the new
 Nexus content, export, URL-rule, and crawl-inspection capabilities. Use it
-alongside [`enhanced_plans.md`](./enhanced_plans.md).
+alongside the Version 1 URL glob grammar implemented in
+[`app/api/url_patterns.py`](../api/url_patterns.py). (An earlier revision of
+this document referenced `enhanced_plans.md` for the glob grammar; that file
+does not exist — the grammar lives in `app/api/url_patterns.py`.)
 
 The frontend must not infer the backend contract from this document alone.
 Fetch the deployed OpenAPI document before implementation:
@@ -73,6 +76,15 @@ Use a single API client for:
 
 The API currently allows configured browser origins, including local frontend
 ports `5173` and `5174`. The deployed CORS configuration remains authoritative.
+The allowlist is controlled by the `API_CORS_ORIGINS` environment variable and
+in production MUST be exactly `https://console.jouledynamics.me`; a live
+preflight on 20 Dec 2026 showed `http://localhost:5173` was also allowed in
+production, so narrowing the Render value is an outstanding operator action.
+
+The console reports backend health from `GET /health` (always `200`,
+`healthy` or `degraded` with per-dependency status for Redis, Postgres, and
+Appwrite) and `GET /ready` (`200` only when all dependencies are up, otherwise
+`503`). The API refuses to boot if any core dependency is down at startup.
 
 ## 3. Existing route compatibility
 
@@ -117,8 +129,11 @@ including:
 
 Pattern editor behavior:
 
-1. Treat the documented glob grammar in `enhanced_plans.md` and the live API
-   contract as the display language.
+1. Treat the documented glob grammar in `app/api/url_patterns.py` (Version 1)
+   and the live API contract as the display language. The patterns are
+   validated by the API (invalid patterns return `422`) and evaluated by the
+   spider when matching links; the `CrawlConfig` schema docstrings that call
+   them "unavailable until crawl matching is implemented" are stale.
 2. Validate a pattern when the operator commits it, such as by entering a
    comma or submitting the form.
 3. Represent valid committed patterns as non-editable chips.
@@ -202,12 +217,16 @@ GET /api/crawls/{crawl_id}/paths
 GET /api/crawls/{crawl_id}/contacts
 GET /api/crawls/{crawl_id}/search
 GET /api/crawls/{crawl_id}/pages/{page_id}/links
-GET /api/crawls/{crawl_id}/events
 GET /api/crawls/{crawl_id}/failures
 GET /api/crawls/{crawl_id}/statistics
 GET /api/crawls/{crawl_id}/pages/{page_id}/metadata
 GET /api/crawls/{crawl_id}/artifacts
 ```
+
+`GET /api/crawls/{crawl_id}/events` is NOT a REST endpoint: it is an SSE-only
+stream (`text/event-stream`, same handler as `GET /api/events`). Do not call it
+as JSON; use the authenticated SSE client with the `Last-Event-ID` header for
+replay. Unknown crawl/page IDs return `404` on these endpoints.
 
 Use the deployed OpenAPI document for exact query parameter names, paging
 fields, and response schemas.
@@ -328,7 +347,8 @@ authenticated SSE client. Never append the token to the SSE URL.
 SSE client requirements:
 
 1. Send `Authorization` and `Last-Event-ID` when reconnecting, as supported by
-   the API contract.
+   the API contract. For the main event stream `Last-Event-ID` is a header
+   only; preview events also accept it as the `last_event_id` query parameter.
 2. Parse `id`, `event`, and `data` fields.
 3. Deduplicate events by server event ID.
 4. Resume from the last received event ID after disconnect.
@@ -381,7 +401,8 @@ Recommended UI states for every async operation:
 
 Do not replace backend errors with a generic success-shaped fallback. Do not
 retry mutations blindly. GET retries must respect cancellation, backoff, and
-the API's rate limits.
+the API's rate limits (global limit 600 requests / 60 s per IP, `429` with a
+`Retry-After` header; login keeps its own 10/min limiter).
 
 ## 12. OpenAPI-driven implementation checks
 
