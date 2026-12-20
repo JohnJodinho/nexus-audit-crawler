@@ -24,7 +24,14 @@ from app.models.schema import (
     DroppedTelemetry,
     ProcessedStreamMessage,
 )
-from app.redis_client import consumer_group_name
+from app.redis_client import (
+    consumer_group_name,
+    dlq_key,
+    persist_consumer_group_name,
+    results_key,
+    tasks_key,
+    telemetry_key,
+)
 
 log = logging.getLogger("audit_crawler.persist")
 
@@ -272,24 +279,104 @@ def persistence_event_key(stream_name: str, message_id: str) -> str:
     return f"redis:{digest}"
 
 
-async def crawl_streams_drained(
+async def _stream_group_drained(
     redis: aioredis.Redis,
-    crawl_id: str,
-    tasks_stream: str,
+    stream_name: str,
+    group_name: str,
+    *,
+    require_group: bool,
 ) -> bool:
-    """Check the worker completion signal and task consumer-group backlog."""
-    if await redis.get(f"crawl:{crawl_id}:control:workers_done"):
+    """
+    True when a consumer group has nothing left to do on a stream.
+
+    Both halves of the backlog matter: ``pending`` (delivered but never
+    acknowledged) and ``lag`` (never yet delivered — messages sitting
+    unread in the stream). Checking pending alone misses unread lag,
+    which is exactly how the N4 race happened: the results stream still
+    held unread messages while every PEL read 0.
+    """
+    try:
+        groups = await redis.xinfo_groups(stream_name)
+    except Exception:
+        groups = None
+    if groups:
+        # A malformed reply must never read as drained: fail closed.
+        try:
+            for group in groups:
+                if isinstance(group, dict) and group.get("name") == group_name:
+                    return group.get("pending", 0) == 0 and group.get("lag", 0) == 0
+        except Exception:
+            return False
+    # The group does not exist yet. For the task stream that means no
+    # worker ever started consuming, so the crawl cannot be drained.
+    # For a persistence stream it means no persistence consumer ever
+    # started; the stream is drained only if it is empty.
+    if require_group:
+        return False
+    try:
+        return await redis.xlen(stream_name) == 0
+    except Exception:
         return True
 
+
+async def crawl_fully_drained(redis: aioredis.Redis, crawl_id: str) -> bool:
+    """
+    The single shared drain gate for auto-consolidation (N4, live 20 Dec 2026).
+
+    ``workers_done`` means the spider finished *producing* results, not
+    that the persistence worker finished *consuming* them: the flag is set
+    as soon as the task stream drains, while result messages are still
+    unread in the results stream. Three auto-consolidation triggers used
+    to treat that flag as sufficient, so a routine status poll
+    consolidated crawl f37e70ca-… after only 1 of 6 pages had landed.
+
+    A crawl is fully drained only when ALL of these hold:
+
+    1. ``workers_done`` is set.
+    2. The task stream's worker group has 0 pending and 0 unread lag.
+    3. No in-flight processing locks remain for the crawl.
+    4. The persistence groups on the results, telemetry and DLQ streams
+       have 0 pending and 0 unread lag.
+
+    Every auto-consolidation trigger (status poll, get_crawl, the
+    persistence loop, the janitor) and the manual consolidate endpoint
+    must go through this gate — never through ``workers_done`` alone.
+    """
+    # 1. The spider has finished producing results.
     try:
-        worker_group = consumer_group_name(crawl_id)
-        group_info = await redis.xinfo_groups(tasks_stream)
-        for group in group_info:
-            if group.get("name") == worker_group:
-                return group.get("pending", 1) == 0 and group.get("lag", 1) == 0
+        if not await redis.get(f"crawl:{crawl_id}:control:workers_done"):
+            return False
     except Exception:
         return False
-    return False
+
+    # 2. The task stream is fully consumed (pending AND unread lag).
+    if not await _stream_group_drained(
+        redis, tasks_key(crawl_id), consumer_group_name(crawl_id), require_group=True
+    ):
+        return False
+
+    # 3. No in-flight processing locks.
+    try:
+        lock_keys = [k async for k in redis.scan_iter(f"crawl:{crawl_id}:lock:processing:*")]
+    except Exception:
+        return False
+    if lock_keys:
+        return False
+
+    # 4. The persistence worker has consumed every result, telemetry and
+    # DLQ message (pending AND unread lag).
+    persist_group = persist_consumer_group_name(crawl_id)
+    for stream_name in (
+        results_key(crawl_id),
+        dlq_key(crawl_id),
+        telemetry_key(crawl_id),
+    ):
+        if not await _stream_group_drained(
+            redis, stream_name, persist_group, require_group=False
+        ):
+            return False
+
+    return True
 
 
 async def persist_stream_batch(
@@ -356,9 +443,9 @@ async def auto_consolidate_if_drained(
     crawl_id: str,
     tasks_stream: str,
 ) -> bool:
-    """Consolidate once workers and the task stream have both drained."""
+    """Consolidate once the crawl is fully drained (see ``crawl_fully_drained``)."""
     try:
-        if not await crawl_streams_drained(redis, crawl_id, tasks_stream):
+        if not await crawl_fully_drained(redis, crawl_id):
             return False
 
         from app.consolidation import consolidate_crawl

@@ -297,7 +297,7 @@ async def test_search_total_is_full_match_count(client: AsyncClient, mock_db_ses
 
 @pytest.mark.asyncio
 async def test_consolidate_returns_finished_status(
-    client: AsyncClient, mock_db_session: AsyncMock, monkeypatch
+    client: AsyncClient, mock_db_session: AsyncMock, monkeypatch, test_redis
 ):
     crawl_uuid = uuid.uuid4()
     crawl = Crawl(
@@ -311,6 +311,31 @@ async def test_consolidate_returns_finished_status(
         "app.api.routes.control.consolidate_crawl",
         AsyncMock(return_value={"pages_processed": 2}),
     )
+    # N4: manual consolidate is gated on the shared drain gate — arrange
+    # a fully drained crawl (workers_done set, consumer groups empty) so
+    # the endpoint proceeds instead of returning 409.
+    from app.redis_client import (
+        consumer_group_name,
+        dlq_key,
+        persist_consumer_group_name,
+        results_key,
+        tasks_key,
+        telemetry_key,
+    )
+
+    crawl_id = str(crawl_uuid)
+    await test_redis.xgroup_create(
+        tasks_key(crawl_id), consumer_group_name(crawl_id), id="0", mkstream=True
+    )
+    for stream in (
+        results_key(crawl_id),
+        telemetry_key(crawl_id),
+        dlq_key(crawl_id),
+    ):
+        await test_redis.xgroup_create(
+            stream, persist_consumer_group_name(crawl_id), id="0", mkstream=True
+        )
+    await test_redis.set(f"crawl:{crawl_id}:control:workers_done", "1")
 
     resp = await client.post(f"/api/crawls/{crawl_uuid}/consolidate")
     assert resp.status_code == 200

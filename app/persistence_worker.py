@@ -32,6 +32,7 @@ from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import settings
+from app.crawl_progress import TERMINAL_STATUSES
 from app.inventory import upsert_inventory
 from app.db.engine import get_sessionmaker
 from app.models.schema import (
@@ -321,14 +322,26 @@ async def process_result_message(
     for phone in phones:
         session.add(PageContact(page_id=page_id, kind="phone", value=phone))
 
-    # 5. Increment crawl pages_processed statistic and ensure status is running
+    # 5. Increment crawl pages_processed statistic. The counter always
+    # increments — the page was persisted. But the status flip to
+    # "running" is conditional: a late or duplicate result message must
+    # never resurrect a terminal crawl. In live bug N4 (20 Dec 2026)
+    # pages landing after a premature consolidation flipped the row back
+    # to "running" while the status endpoint still reported "finished"
+    # from the consolidated report, so list and detail disagreed and the
+    # counts kept climbing under a Finished badge.
     await session.execute(
         update(Crawl)
         .where(Crawl.id == crawl_uuid)
         .values(
             pages_processed=Crawl.pages_processed + 1,
-            status="running",
         )
+    )
+    await session.execute(
+        update(Crawl)
+        .where(Crawl.id == crawl_uuid)
+        .where(Crawl.status.not_in(TERMINAL_STATUSES))
+        .values(status="running")
     )
 
     # 6. Run deterministic audit rules and bulk-upsert findings (Phase 2)

@@ -203,6 +203,25 @@ async def test_persistence_consumes_result_message():
         [],
     ]
     mock_redis.xlen.return_value = 0
+    # N4: the persistence loop's auto-consolidation now goes through the
+    # shared drain gate, which reads XINFO GROUPS (pending AND unread
+    # lag). The mocked Redis must answer that like a drained crawl, or
+    # the loop never exits.
+    from app.redis_client import consumer_group_name, persist_consumer_group_name
+
+    mock_redis.xinfo_groups = AsyncMock(
+        return_value=[
+            {"name": consumer_group_name(crawl_id), "pending": 0, "lag": 0},
+            {"name": persist_consumer_group_name(crawl_id), "pending": 0, "lag": 0},
+        ]
+    )
+    # The gate also scans for in-flight processing locks; the mock must
+    # answer that scan with an (empty) async iterator, not an AsyncMock.
+    async def _empty_scan(*_args, **_kwargs):
+        return
+        yield  # noqa: unreachable — makes this an async generator
+
+    mock_redis.scan_iter = _empty_scan
 
     transaction_committed = False
 
