@@ -37,6 +37,7 @@ async def consolidate_crawl(
     crawl_uuid: uuid.UUID,
     crawl_id: str,
     redis=None,
+    trigger: str = "api",
 ) -> Dict[str, Any]:
     """
     Execute site-wide audit consolidation and finalize the crawl record.
@@ -287,6 +288,23 @@ async def consolidate_crawl(
             redis=redis,
         )
         await session.commit()
+
+        # Phase 3 Part B (W-7): one row per consolidation with the trigger
+        # source and the counts at consolidation time.
+        from app.observability import emit_event
+
+        emit_event(
+            "INFO", "consolidation", "consolidation_completed",
+            f"Crawl {crawl_id} consolidated ({trigger}).",
+            details={
+                "crawl_id": crawl_id,
+                "trigger": trigger,
+                "pages_processed": pages_processed,
+                "pages_discovered": pages_discovered,
+                "pages_failed": pages_failed,
+            },
+            crawl_id=crawl_uuid,
+        )
 
     log.info(
         "[CONSOLIDATION] Crawl %s finalized successfully: %d pages, %d emails, %d phones, security=%d/100",

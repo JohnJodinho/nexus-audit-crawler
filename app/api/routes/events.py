@@ -163,8 +163,17 @@ async def _event_stream(
     ready_cursor: int | None,
     resync_required: bool,
     redis_task: asyncio.Task | None = None,
-    redis_client = None,
+    redis_client=None,
+    crawl_id: str | None = None,
 ) -> AsyncIterator[str]:
+    # Phase 3 Part B (W-2): one durable row per stream, with the frame
+    # count and lifetime — previously a disconnect left no trace anywhere.
+    from app.observability import emit_event
+
+    started_at = asyncio.get_running_loop().time()
+    frames_sent = 0
+    last_event_id: int | None = after_id
+    reason = "client_disconnect"
     try:
         initial_frame, after_id = _initial_frame(after_id, ready_cursor, resync_required)
         if initial_frame is not None:
@@ -176,19 +185,40 @@ async def _event_stream(
                 events = await _read_events(session_factory, after_id, crawl_uuid)
             except SQLAlchemyError as exc:
                 log.error("SSE event query failed (%s).", type(exc).__name__)
+                reason = "stream_error"
                 yield "event: stream_error\ndata: {\"retryable\":true}\n\n"
                 return
 
             frames = _event_frames(events)
             if frames:
                 for frame, after_id in frames:
+                    frames_sent += 1
+                    last_event_id = after_id
                     yield frame
                 continue
 
             if await _wait_for_event(wake_event):
                 yield ": keep-alive\n\n"
+    except asyncio.CancelledError:
+        reason = "cancelled"
+        raise
     finally:
         await _close_event_stream(connection, listener_callback, redis_task, redis_client)
+        duration_seconds = round(asyncio.get_running_loop().time() - started_at, 6)
+        emit_event(
+            "INFO",
+            "sse",
+            "sse_disconnect",
+            f"SSE stream ended ({reason}).",
+            details={
+                "crawl_id": crawl_id,
+                "duration_seconds": duration_seconds,
+                "frames_sent": frames_sent,
+                "last_event_id": last_event_id,
+                "reason": reason,
+            },
+            crawl_id=str(crawl_uuid) if crawl_uuid is not None else None,
+        )
 
 
 def _parse_event_cursor(last_event_id: str | None) -> int | None:
@@ -316,6 +346,18 @@ async def stream_crawl_events(
     except (asyncpg.PostgresError, OSError, TimeoutError, SQLAlchemyError, ValueError, RuntimeError) as exc:
         await _close_event_stream(connection, notify_callback if connection else None, redis_task, redis_client)
         log.error("Unable to initialize SSE event stream (%s).", type(exc).__name__)
+        # Phase 3 Part B (W-2): a stream that cannot initialise at all
+        # leaves no row either — record the failure (exception class only).
+        from app.observability import emit_event
+
+        emit_event(
+            "ERROR",
+            "sse",
+            "sse_init_failed",
+            "SSE event stream failed to initialise.",
+            details={"crawl_id": crawl_id, "error_class": type(exc).__name__},
+            crawl_id=str(crawl_uuid) if crawl_uuid is not None else None,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The event stream is temporarily unavailable.",
@@ -333,6 +375,7 @@ async def stream_crawl_events(
             resync_required=resync_required,
             redis_task=redis_task,
             redis_client=redis_client,
+            crawl_id=crawl_id,
         ),
         media_type="text/event-stream",
         headers={

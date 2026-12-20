@@ -108,6 +108,13 @@ async def ensure_core_dependencies(
             log.info("[HEALTH] Dependency '%s' OK (%s).", name, entry["detail"])
         else:
             log.error("[HEALTH] Dependency '%s' FAILED: %s.", name, entry["detail"])
+    # Phase 3 Part B (W-1): persist the boot-time probe result. A boot
+    # failure kills the process before it can write, so the durable
+    # signal of a boot-loop is the *absence* of new heartbeats after the
+    # last healthy probe (see observability.maybe_record_health).
+    from app.observability import schedule_health_recording
+
+    schedule_health_recording(results)
     if not dependencies_healthy(results):
         failed = sorted(
             name for name, entry in results.items() if entry["status"] != "ok"
@@ -133,6 +140,11 @@ async def cached_dependency_status() -> dict[str, dict[str, str]]:
             return _cached_results
     _cached_results = await check_dependencies()
     _cached_at = now
+    # Phase 3 Part B (W-1): record on state change / failure + a 60 s
+    # heartbeat — never on every probe (Render probes ~every 5 s).
+    from app.observability import schedule_health_recording
+
+    schedule_health_recording(_cached_results)
     return _cached_results
 
 
@@ -141,3 +153,6 @@ def reset_dependency_cache() -> None:
     global _cached_results, _cached_at
     _cached_results = None
     _cached_at = None
+    from app.observability import reset_health_recording
+
+    reset_health_recording()

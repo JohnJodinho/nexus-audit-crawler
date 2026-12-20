@@ -285,6 +285,9 @@ async def _reclaim_stale_tasks(
         len(stale_ids),
     )
 
+    # Phase 3 Part B (W-8): count what the reclaim did for the durable row.
+    reclaimed_count = 0
+    dlq_count = 0
     for message in claimed:
         message_id = message[0]
         fields: dict = message[1] if len(message) > 1 else {}
@@ -305,6 +308,7 @@ async def _reclaim_stale_tasks(
                     log=log,
                 )
                 await redis.xack(_tasks_stream, _consumer_group, message_id)
+                dlq_count += 1
             except aioredis.ResponseError as exc:
                 log.error(
                     "[JANITOR] Failed to route task %s to DLQ: %s",
@@ -323,6 +327,7 @@ async def _reclaim_stale_tasks(
             try:
                 new_msg_id = await redis.xadd(_tasks_stream, requeue_payload)
                 await redis.xack(_tasks_stream, _consumer_group, message_id)
+                reclaimed_count += 1
                 log.info(
                     "[JANITOR] Re-published stale task: old=%s new=%s url=%s retry=%d",
                     message_id,
@@ -337,6 +342,19 @@ async def _reclaim_stale_tasks(
                     exc,
                     exc_info=True,
                 )
+
+    if reclaimed_count or dlq_count:
+        from app.observability import emit_event
+
+        emit_event(
+            "WARNING", "janitor", "janitor_reclaim",
+            f"Janitor reclaimed {reclaimed_count} stale task(s) for crawl {crawl_id}.",
+            details={
+                "crawl_id": crawl_id,
+                "reclaimed": reclaimed_count,
+                "sent_to_dlq": dlq_count,
+            },
+        )
 
 
 async def evaluate_crawl_completion(redis: aioredis.Redis, crawl_id: str) -> bool:
@@ -362,7 +380,7 @@ async def evaluate_crawl_completion(redis: aioredis.Redis, crawl_id: str) -> boo
     return await crawl_fully_drained(redis, crawl_id)
 
 
-async def run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None = None) -> Optional[dict]:
+async def run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None = None, trigger: str = "janitor") -> Optional[dict]:
     """
     Execute consolidation on the Postgres database for the given crawl_id.
     """
@@ -370,13 +388,13 @@ async def run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None = 
     if owns_redis:
         redis = create_redis_pool()
     try:
-        return await _run_crawl_consolidation(crawl_id, redis)
+        return await _run_crawl_consolidation(crawl_id, redis, trigger=trigger)
     finally:
         if owns_redis and redis is not None:
             await redis.aclose()
 
 
-async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None) -> Optional[dict]:
+async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None, trigger: str = "janitor") -> Optional[dict]:
     async with async_session_factory() as session:
         # Determine target UUID deterministically
         try:
@@ -405,6 +423,29 @@ async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None) 
 
         if crawl.status == "finished":
             log.info("[CONSOLIDATION] Crawl '%s' is already marked 'finished'.", crawl_id)
+            # Phase 3 Part B (W-7, FM-14): the duplicate detector — a
+            # second run finding the crawl already finished must not emit
+            # a second finished event pair; record the skip instead.
+            from app.observability import emit_event
+
+            emit_event(
+                "WARNING", "consolidation", "consolidation_skipped",
+                f"Consolidation skipped: crawl {crawl_id} already finished.",
+                details={"crawl_id": crawl_id, "trigger": trigger, "status": crawl.status},
+                crawl_id=crawl.id,
+            )
+            return crawl.config.get("consolidation") if crawl.config else {}
+
+        if crawl.status == "consolidating":
+            log.info("[CONSOLIDATION] Crawl '%s' is already consolidating.", crawl_id)
+            from app.observability import emit_event
+
+            emit_event(
+                "WARNING", "consolidation", "consolidation_skipped",
+                f"Consolidation skipped: crawl {crawl_id} already consolidating.",
+                details={"crawl_id": crawl_id, "trigger": trigger, "status": crawl.status},
+                crawl_id=crawl.id,
+            )
             return crawl.config.get("consolidation") if crawl.config else {}
 
         # Set status to consolidating
@@ -420,7 +461,7 @@ async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None) 
         await session.commit()
 
         # Run consolidation
-        report = await consolidate_crawl(session=session, crawl_uuid=crawl.id, crawl_id=crawl_id, redis=redis)
+        report = await consolidate_crawl(session=session, crawl_uuid=crawl.id, crawl_id=crawl_id, redis=redis, trigger=trigger)
         return report
 
 
@@ -559,7 +600,7 @@ async def _cli_main() -> None:
 
     if args.consolidate:
         log.info("[CONSOLIDATE] Running consolidation for crawl_id='%s'...", crawl_id)
-        report = await run_crawl_consolidation(crawl_id)
+        report = await run_crawl_consolidation(crawl_id, trigger="cli")
         await close_engine()
         if report:
             print(f"Consolidation complete: {report}")

@@ -34,8 +34,8 @@ async def test_retention_cleanup_deletes_expired_audit_and_event_rows(monkeypatc
 
     await maintenance.cleanup_expired_api_records()
 
-    assert session.execute.await_count == 2
+    assert session.execute.await_count == 3
     table_names = [statement.table.name for statement in (
         call.args[0] for call in session.execute.await_args_list
     )]
-    assert table_names == ["api_action_audit", "crawl_api_events"]
+    assert table_names == ["api_action_audit", "crawl_api_events", "system_logs"]

@@ -65,9 +65,63 @@ def _add_page_html_file_id(connection: Connection) -> None:
     )
 
 
+def _add_system_logs(connection: Connection) -> None:
+    """Create ``public.system_logs`` (Phase 3 Part B observability).
+
+    Explicit versioned step (migration 3) so existing deployments apply
+    it at boot via ``init_db()`` — do NOT rely on
+    ``Base.metadata.create_all`` for it. Idempotent: every statement
+    uses ``IF NOT EXISTS``.
+    """
+    connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.system_logs (
+                id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                level       VARCHAR(16) NOT NULL,
+                component   VARCHAR(64) NOT NULL,
+                event_type  VARCHAR(64) NOT NULL,
+                crawl_id    UUID NULL,
+                request_id  VARCHAR(64) NULL,
+                message     TEXT NOT NULL,
+                details     JSONB NOT NULL DEFAULT '{}'::jsonb
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_system_logs_created_at "
+            "ON public.system_logs (created_at DESC)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_system_logs_component_event "
+            "ON public.system_logs (component, event_type, created_at DESC)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_system_logs_crawl "
+            "ON public.system_logs (crawl_id, created_at DESC) "
+            "WHERE crawl_id IS NOT NULL"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_system_logs_level "
+            "ON public.system_logs (level, created_at DESC) "
+            "WHERE level IN ('ERROR', 'CRITICAL')"
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
     (2, "add_page_html_file_id", _add_page_html_file_id),
+    (3, "add_system_logs", _add_system_logs),
 )
 
 

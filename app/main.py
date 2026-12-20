@@ -546,6 +546,19 @@ async def main() -> None:
 
     except Exception as exc:
         log.critical("Unhandled exception in main: %s", exc, exc_info=True)
+        # Phase 3 Part B (W-8): a worker process dying is otherwise only
+        # a Render log line — record it durably (error class only).
+        from app.observability import emit_event
+
+        emit_event(
+            "CRITICAL", "worker", "worker_failed",
+            "Crawler worker exited with an unhandled exception.",
+            details={
+                "worker_id": "main",
+                "crawl_id": CRAWL_ID,
+                "error_class": type(exc).__name__,
+            },
+        )
         raise
 
     finally:
@@ -577,6 +590,18 @@ async def run_workers_for_crawl(crawl_id: str, worker_count: int = 2) -> None:
         log.info("[WORKER_SPAWNER] In-process workers cancelled for crawl %s.", crawl_id)
     except Exception as exc:
         log.error("[WORKER_SPAWNER] In-process worker error for %s: %s", crawl_id, exc, exc_info=True)
+        # Phase 3 Part B (W-8): same durable worker-failure row as main().
+        from app.observability import emit_event
+
+        emit_event(
+            "ERROR", "worker", "worker_failed",
+            f"In-process workers for crawl {crawl_id} exited with an error.",
+            details={
+                "worker_id": "inproc",
+                "crawl_id": crawl_id,
+                "error_class": type(exc).__name__,
+            },
+        )
     finally:
         await redis.aclose()
 

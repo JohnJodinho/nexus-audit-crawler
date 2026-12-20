@@ -31,6 +31,7 @@ from app.api.maintenance import run_api_retention_cleanup
 from app.api.rate_limit import RateLimitMiddleware
 from app.api.routes import (
     auth,
+    client_events,
     control,
     crawls,
     events,
@@ -161,18 +162,48 @@ async def run_multitenant_janitor_manager():
     log.info("[JANITOR_MANAGER] Starting multi-tenant PEL janitor manager...")
     redis = create_redis_pool()
 
+    # Phase 3 Part B (W-8, FM-05): crawls already reported as stale, so a
+    # crawl sitting non-terminal for > 6 h is recorded once, not every
+    # 60 s loop iteration.
+    _stale_reported: set[str] = set()
+
     try:
         while True:
             try:
                 async with get_db_session() as session:
                     stmt = select(Crawl).where(Crawl.status.in_(["queued", "running", "paused"]))
                     res = await session.execute(stmt)
+                    active_crawl_ids: set[str] = set()
                     for c in res.scalars().all():
                         cid = (c.config or {}).get("crawl_id") or str(c.id)
+                        active_crawl_ids.add(cid)
                         existing = _janitor_tasks.get(cid)
                         if existing is None or existing.done():
                             log.info("[JANITOR_MANAGER] Attaching PEL janitor for crawl: %s", cid)
                             _janitor_tasks[cid] = asyncio.create_task(janitor_loop(redis, cid))
+                        # Stale-crawl early warning: non-terminal for > 6 h.
+                        started_at = getattr(c, "started_at", None)
+                        if started_at is not None and cid not in _stale_reported:
+                            import datetime as _datetime
+
+                            if started_at.tzinfo is None:
+                                started_at = started_at.replace(tzinfo=_datetime.timezone.utc)
+                            age = _datetime.datetime.now(_datetime.UTC) - started_at
+                            if age > _datetime.timedelta(hours=6):
+                                _stale_reported.add(cid)
+                                from app.observability import emit_event
+
+                                emit_event(
+                                    "WARNING", "janitor", "stale_crawl_detected",
+                                    f"Crawl {cid} has been non-terminal for over 6 hours.",
+                                    details={
+                                        "crawl_id": cid,
+                                        "status": c.status,
+                                        "age_hours": round(age.total_seconds() / 3600, 1),
+                                    },
+                                )
+                    # Forget reports for crawls that are no longer active.
+                    _stale_reported.intersection_update(active_crawl_ids)
 
                 done_cids = [cid for cid, t in _janitor_tasks.items() if t.done()]
                 for cid in done_cids:
@@ -413,6 +444,12 @@ def create_app() -> FastAPI:
         events.router,
         prefix="/api",
         tags=["Events"],
+        dependencies=[Depends(require_authenticated_principal)],
+    )
+    # Phase 3 Part B (B.5): console telemetry intake (auth'd, 202).
+    app.include_router(
+        client_events.router,
+        tags=["Telemetry"],
         dependencies=[Depends(require_authenticated_principal)],
     )
     app.include_router(auth.router)
