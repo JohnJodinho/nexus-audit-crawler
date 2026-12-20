@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import resolve_crawl_uuid
 from app.api.event_log import append_crawl_event
+from app.crawl_progress import live_pages_discovered
 from app.inventory import upsert_inventory
 from app.models.schema import (
     Crawl,
@@ -71,6 +72,21 @@ async def process_telemetry_message(session, crawl_id: str, payload: Dict[str, A
             processing_status=payload.get("inventory_status", "queued"),
             exclusion_reason=payload.get("pattern_reason") or payload.get("drop_reason"),
             matched_rule_id=payload.get("matched_rule_id") or None,
+        )
+    if payload.get("drop_reason") == "URL_DISCOVERED":
+        # The spider emits exactly one URL_DISCOVERED telemetry message per
+        # newly queued URL (Gate 5, after the atomic discovery-ledger SADD
+        # dedupes it). This is the durable discovered count: previously no
+        # code path ever wrote Crawl.pages_discovered, so the status
+        # endpoint, SSE progress frames and MCP status all reported 0
+        # discovered for the whole crawl (live bug, 20 Dec 2026). The seed
+        # itself is counted at crawl creation (pages_discovered=1); only
+        # spider discoveries increment here. Stream-message claiming in the
+        # caller makes this idempotent under redelivery.
+        await session.execute(
+            update(Crawl)
+            .where(Crawl.id == crawl_uuid)
+            .values(pages_discovered=Crawl.pages_discovered + 1)
         )
     session.add(
         DroppedTelemetry(
@@ -164,7 +180,14 @@ async def persist_stream_message(
                 crawl_obj = None
 
             processed_count = getattr(crawl_obj, "pages_processed", 1) or 1
-            discovered_count = getattr(crawl_obj, "pages_discovered", 0) or 0
+            # Live discovered count: durable DB count merged with the Redis
+            # discovery ledger (max of the two), so progress frames carry a
+            # real mid-crawl number instead of the always-0 DB column.
+            discovered_count = await live_pages_discovered(
+                redis,
+                crawl_id,
+                getattr(crawl_obj, "pages_discovered", 0) or 0,
+            )
             failed_count = getattr(crawl_obj, "pages_failed", 0) or 0
             config_dict = getattr(crawl_obj, "config", {}) or {}
             max_pages_cfg = config_dict.get("max_pages", 15) if isinstance(config_dict, dict) else 15
@@ -200,6 +223,10 @@ async def persist_stream_message(
                     "pages_failed": failed_count,
                     "progress": calc_progress,
                     "latest_url": payload.get("url"),
+                    # Progress frames are emitted while the crawl is
+                    # running, so discovery is by definition not complete:
+                    # discovered_count is a running count, not a total.
+                    "discovery_complete": False,
                 },
                 dedupe_key=persistence_event_key(stream_name, message_id) + ":progress",
                 redis=redis,

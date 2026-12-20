@@ -134,6 +134,13 @@ class CrawlStatusResponse(BaseModel):
     findings_count: int = 0
     progress: float = Field(..., ge=0.0, le=1.0, description="Estimated completion progress (0.0 to 1.0).")
     next_recommended_action: Literal["wait", "retrieve", "none"]
+    # True once no more URLs can be discovered (terminal status, or the
+    # workers-drained flag is set). While False, pages_discovered is a
+    # running count, NOT a total — render "N discovered so far", never
+    # "N of M" against it as a total.
+    discovery_complete: bool = False
+    # Seconds from started_at to finished_at (terminal) or now (live).
+    elapsed_seconds: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +233,17 @@ class CrawlSummaryResponse(BaseModel):
     finding_counts_by_category: Dict[str, int]
     finding_counts_by_severity: Dict[str, int]
     top_findings: List[AuditFindingResponse]
+    # Live progress, same corrected source as GET .../status: counts so far
+    # (findings_count is the total findings for the crawl to date).
+    pages_discovered: int = 0
+    pages_processed: int = 0
+    pages_failed: int = 0
+    findings_count: int = 0
+    # False while discovery is still running — pages_discovered is a running
+    # count, not a total. True once the total is final.
+    discovery_complete: bool = False
+    # Seconds from started_at to finished_at (terminal) or now (live).
+    elapsed_seconds: float = 0.0
 
 
 # ---------------------------------------------------------------------------
