@@ -71,9 +71,9 @@ burst-bounded 429s, health recording on state change / failure + 60 s
 heartbeat), wiring W-1–W-8, `POST /api/telemetry/client-events`
 (202, allowlisted `sse_disconnect` / `sse_reconnect`,
 `component='console'`), and 12 new tests in
-`tests/test_observability_phase3.py`. **No PR is open for it yet and
-it is NOT merged to `main` and NOT deployed** (checked 20 Dec 2026
-~21:50 WAT). Until it merges, this document describes the
+`tests/test_observability_phase3.py`. **PR #4 is open for it**
+(https://github.com/JohnJodinho/nexus-audit-crawler/pull/4) and it is
+NOT merged to `main` and NOT deployed (checked 20 Dec 2026 ~22:20 WAT). Until it merges, this document describes the
 observability that **exists** on `main` today (§2, §4.7); it does not
 describe Part B as if it were live.
 4. **Authenticated measurements do not exist yet.** Phase 3 measurement could not
@@ -649,9 +649,10 @@ history (FM-04), dispatch outcome per crawl (FM-09), janitor reclaims
 (FM-A1/A2), consolidation runs (FM-03). That is the whole of Phase 3
 Part B (specified in `PHASE3_FAILURE_MODES.md` §B, not implemented):
 one `system_logs` table, 90-day retention, 8 wiring points, 12 tests.
-**Status 20 Dec 2026 ~21:50 WAT: implemented on branch
+**Status 20 Dec 2026 ~22:20 WAT: implemented on branch
 `phase-3-observability-backend` (remote head `a9605c9`), NOT merged to
-`main`, no PR open yet.** The branch adds the `system_logs` table
+`main`; PR #4 is open
+(https://github.com/JohnJodinho/nexus-audit-crawler/pull/4).** The branch adds the `system_logs` table
 (migration 3), `app/observability.py`, wiring W-1–W-8 and
 `POST /api/telemetry/client-events` (see caveat 3). Until it merges
 and deploys, none of it is recorded in production. Do not present
@@ -913,8 +914,9 @@ otherwise.
 - **Known open items:** N4 **fixed** (PR #3, `baa49efd`) — live
   verification of the fix still open (zibeh.ng watch plan);
   observability Part B implemented on branch
-  `phase-3-observability-backend` (remote head `a9605c9`), not merged,
-  no PR open yet; mid-run "Discovering…" wording unverified live;
+  `phase-3-observability-backend` (remote head `a9605c9`), not merged;
+  PR #4 is open
+  (https://github.com/JohnJodinho/nexus-audit-crawler/pull/4); mid-run "Discovering…" wording unverified live;
   FM-A6 delete-purge failure untraced; `dropped_telemetry` anomaly
   (739 rows with success-like reasons) unproven.
 - **Never:** paste a secret anywhere; change `REDIS_URL` in only one
@@ -970,6 +972,6 @@ When the system changes, update the doc in the same PR as the code
 change where the change is behaviour-visible, and keep the header
 **Scope** line (backend + console main SHAs, deploy ids) current.
 At the time of writing, Phase 3 Part B observability is implemented on
-branch `phase-3-observability-backend` (not merged); when that branch
-merges, caveat 3 and §4.7 must be updated to say so and the deploy id
-recorded — until then they must keep saying "branch, not live".
+branch `phase-3-observability-backend` with PR #4 open (not merged); when
+that PR merges, caveat 3 and §4.7 must be updated to say so and the deploy
+id recorded — until then they must keep saying "branch, not live".
