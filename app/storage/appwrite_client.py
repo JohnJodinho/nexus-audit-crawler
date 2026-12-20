@@ -57,6 +57,89 @@ class AppwriteStorageClient:
             self._storage = Storage(client)
         return self._storage
 
+    @property
+    def is_configured(self) -> bool:
+        """True when all values needed for a storage call are present."""
+        return bool(self.bucket_id and self.api_key and self.project_id)
+
+    def _require_configured(self, operation: str) -> bool:
+        """Log (loudly) when an upload is skipped for missing configuration.
+
+        Uploads used to return ``""`` silently here, so a crawl could report
+        success while no content was stored (Phase 1 finding P0-1). Callers
+        must now treat a missing configuration as a failure; this log line
+        makes the skip visible even when a caller forgets.
+        """
+        if self.is_configured:
+            return True
+        log.error(
+            "[STORAGE] Appwrite storage is not configured; cannot %s. "
+            "Set APP_WRITE_PROJECT_ID, APP_WRITE_API_KEY and APP_WRITE_BUCKET_ID.",
+            operation,
+        )
+        return False
+
+    async def ping(self) -> None:
+        """Cheap liveness check: the bucket must exist and be readable.
+
+        Raises when storage is unconfigured or the bucket cannot be read.
+        Used by the API startup dependency gate (``/ready``).
+        """
+        if not self.is_configured:
+            raise RuntimeError("Appwrite storage is not configured.")
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._sync_ping)
+
+    def _sync_ping(self) -> None:
+        storage = self._get_storage()
+        storage.get_bucket(bucket_id=self.bucket_id)
+
+    async def delete_file(self, file_id: str) -> None:
+        """Delete one blob. Raises on failure so callers can record it."""
+        if not self.is_configured:
+            raise RuntimeError("Appwrite storage is not configured.")
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._sync_delete, file_id)
+
+    def _sync_delete(self, file_id: str) -> None:
+        storage = self._get_storage()
+        storage.delete_file(bucket_id=self.bucket_id, file_id=file_id)
+
+    async def file_exists(self, file_id: str) -> bool:
+        """True when the blob exists; False when Appwrite reports it missing."""
+        if not self.is_configured:
+            raise RuntimeError("Appwrite storage is not configured.")
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self._sync_file_exists, file_id)
+
+    def _sync_file_exists(self, file_id: str) -> bool:
+        from appwrite.exception import AppwriteException
+
+        storage = self._get_storage()
+        try:
+            storage.get_file(bucket_id=self.bucket_id, file_id=file_id)
+            return True
+        except AppwriteException as exc:
+            if exc.code == 404:
+                return False
+            raise
+        """Lazy-initialize the Appwrite Storage service."""
+        if self._storage is None:
+            from appwrite.client import Client
+            from appwrite.services.storage import Storage
+
+            client = Client()
+            if self.endpoint:
+                client.set_endpoint(self.endpoint)
+            if self.project_id:
+                client.set_project(self.project_id)
+            if self.api_key:
+                client.set_key(self.api_key)
+
+            self._client = client
+            self._storage = Storage(client)
+        return self._storage
+
     async def upload_markdown(
         self,
         crawl_id: str,
@@ -80,8 +163,7 @@ class AppwriteStorageClient:
         str
             The Appwrite File ID for the stored object.
         """
-        if not self.bucket_id or not self.api_key or not self.project_id:
-            log.warning("[STORAGE] Appwrite credentials not configured; skipping blob upload.")
+        if not self._require_configured("upload markdown"):
             return ""
 
         # Construct a safe Appwrite file ID (<= 36 chars, alphanumeric/._-)
@@ -106,7 +188,9 @@ class AppwriteStorageClient:
         html_text: str,
     ) -> str:
         """Upload the original fetched HTML as a separately identified artifact."""
-        if not html_text or not self.bucket_id or not self.api_key or not self.project_id:
+        if not html_text:
+            return ""
+        if not self._require_configured("upload HTML"):
             return ""
         file_id = f"html_{fingerprint[:31]}"
         filename = f"{fingerprint[:16]}.html"
@@ -129,7 +213,7 @@ class AppwriteStorageClient:
         """
         Upload screenshot PNG bytes to Appwrite Storage.
         """
-        if not self.bucket_id or not self.api_key or not self.project_id:
+        if not self._require_configured("upload screenshot"):
             return ""
 
         file_id = f"shot_{fingerprint[:30]}"
@@ -155,7 +239,7 @@ class AppwriteStorageClient:
         """
         Upload oversized JSON payload (hydration / XHR dump > 16 KB) to Appwrite Storage.
         """
-        if not self.bucket_id or not self.api_key or not self.project_id:
+        if not self._require_configured("upload JSON payload"):
             return ""
 
         import json
@@ -186,7 +270,7 @@ class AppwriteStorageClient:
         """
         Upload arbitrary binary data to Appwrite Storage.
         """
-        if not self.bucket_id or not self.api_key or not self.project_id:
+        if not self._require_configured("upload bytes"):
             return ""
 
         loop = asyncio.get_event_loop()

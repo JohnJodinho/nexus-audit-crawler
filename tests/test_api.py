@@ -61,10 +61,18 @@ async def client(mock_db_session: AsyncMock, test_redis) -> AsyncGenerator[Async
     async def override_audit(*_args):
         return None
 
+    async def override_dependency_checker():
+        return {
+            "redis": {"status": "ok", "detail": "redis://localhost:6379"},
+            "postgres": {"status": "ok", "detail": "SELECT 1 succeeded"},
+            "appwrite": {"status": "ok", "detail": "bucket reachable"},
+        }
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_redis] = override_get_redis
     app.dependency_overrides[require_authenticated_principal] = override_auth
     app.state.audit_action_writer = override_audit
+    app.state.dependency_checker = override_dependency_checker
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
@@ -82,6 +90,49 @@ async def test_health_check(client: AsyncClient):
     data = resp.json()
     assert data["status"] == "healthy"
     assert data["service"] == "nexus-audit-crawler-api"
+
+
+@pytest.mark.asyncio
+async def test_health_reports_degraded_dependencies_and_ready_503s():
+    """Per-dependency /health detail + /ready gate (Phase 1 L1)."""
+    from app.api.app import create_app as _create_app
+
+    app = _create_app()
+
+    async def _degraded_checker():
+        return {
+            "redis": {"status": "ok", "detail": "redis://localhost:6379"},
+            "postgres": {"status": "error", "detail": "ConnectionError"},
+            "appwrite": {"status": "ok", "detail": "bucket reachable"},
+        }
+
+    app.state.dependency_checker = _degraded_checker
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        health = await ac.get("/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["status"] == "degraded"
+        assert body["dependencies"]["postgres"]["status"] == "error"
+        assert body["dependencies"]["redis"]["status"] == "ok"
+        ready = await ac.get("/ready")
+        assert ready.status_code == 503
+        assert ready.json()["status"] == "not_ready"
+
+    async def _ok_checker():
+        return {
+            "redis": {"status": "ok", "detail": "redis://localhost:6379"},
+            "postgres": {"status": "ok", "detail": "SELECT 1 succeeded"},
+            "appwrite": {"status": "ok", "detail": "bucket reachable"},
+        }
+
+    app.state.dependency_checker = _ok_checker
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        assert (await ac.get("/health")).json()["status"] == "healthy"
+        ready = await ac.get("/ready")
+        assert ready.status_code == 200
+        assert ready.json()["status"] == "ready"
 
 
 @pytest.mark.asyncio
@@ -231,7 +282,8 @@ async def test_create_crawl_duplicate_deduplication(client: AsyncClient, mock_db
         "config": {"max_pages": 10, "max_depth": 1, "worker_count": 2},
     }
     resp = await client.post("/api/crawls", json=payload)
-    assert resp.status_code == 201
+    # Duplicate creation returns 200 with is_duplicate=true (Phase 2 P2-1).
+    assert resp.status_code == 200
     data = resp.json()
     assert data["is_duplicate"] is True
     assert data["crawl_id"] == "existing-crawl-123"
@@ -377,14 +429,17 @@ async def test_get_findings_paginated(client: AsyncClient, mock_db_session: Asyn
         detected_at=datetime.datetime.now(datetime.UTC),
     )
 
-    # 1st call for total count, 2nd call for findings list
+    # 1st call crawl-exists check, 2nd call for total count, 3rd call for findings list
+    mock_crawl_res = MagicMock()
+    mock_crawl_res.scalar_one_or_none.return_value = crawl_uuid
+
     mock_count_res = MagicMock()
     mock_count_res.scalar_one.return_value = 1
 
     mock_list_res = MagicMock()
     mock_list_res.scalars.return_value.all.return_value = [f1]
 
-    mock_db_session.execute.side_effect = [mock_count_res, mock_list_res]
+    mock_db_session.execute.side_effect = [mock_crawl_res, mock_count_res, mock_list_res]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/findings?category=seo")
     assert resp.status_code == 200
@@ -490,14 +545,17 @@ async def test_list_pages(client: AsyncClient, mock_db_session: AsyncMock):
     )
     p1.findings = [f1]
 
-    # 1st call count, 2nd call pages
+    # 1st call crawl-exists check, 2nd call count, 3rd call pages
+    mock_crawl_res = MagicMock()
+    mock_crawl_res.scalar_one_or_none.return_value = crawl_uuid
+
     mock_count_res = MagicMock()
     mock_count_res.scalar_one.return_value = 1
 
     mock_pages_res = MagicMock()
     mock_pages_res.scalars.return_value.all.return_value = [p1]
 
-    mock_db_session.execute.side_effect = [mock_count_res, mock_pages_res]
+    mock_db_session.execute.side_effect = [mock_crawl_res, mock_count_res, mock_pages_res]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/pages")
     assert resp.status_code == 200
@@ -875,10 +933,12 @@ async def test_delete_crawl(client: AsyncClient, mock_db_session: AsyncMock, tes
     res_crawl.scalar_one_or_none.return_value = mock_crawl
     res_pages = MagicMock()
     res_pages.scalars.return_value.all.return_value = []
+    res_exports = MagicMock()
+    res_exports.scalars.return_value.all.return_value = []
     res_event = MagicMock()
     res_event.scalar_one_or_none.return_value = 123
 
-    mock_db_session.execute.side_effect = [res_crawl, res_pages, res_event, MagicMock()]
+    mock_db_session.execute.side_effect = [res_crawl, res_pages, res_exports, res_event, MagicMock()]
 
     resp = await client.delete(f"/api/crawls/{crawl_id}")
     assert resp.status_code == 200

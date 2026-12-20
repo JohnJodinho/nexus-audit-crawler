@@ -707,6 +707,12 @@ class AuditSpider(Spider):
         )
         extraction["metadata"] = audit_metadata
         extraction["raw_html"] = html_text
+        # The link scan above collects same-domain links into
+        # ``discovered_links``; attach them to the yielded item so the
+        # persistence worker can write ``page_links`` rows. Previously the
+        # list was built and then dropped, so ``page_links`` stayed empty
+        # for every crawl (Phase 1 findings L5/C-4).
+        extraction["discovered_links"] = discovered_links
 
         # -------------------------------------------------------------------
         # Optional Screenshot via Playwright & Appwrite

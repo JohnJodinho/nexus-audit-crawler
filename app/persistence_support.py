@@ -152,7 +152,7 @@ async def persist_stream_message(
 
     crawl_uuid = resolve_crawl_uuid(crawl_id)
     if stream_name == result_stream:
-        await result_processor(session, crawl_id, message_id, payload)
+        new_finding_ids = await result_processor(session, crawl_id, message_id, payload)
         if payload.get("url"):
             # Compute current progress metrics for rich real-time SSE updates
             crawl_obj = None
@@ -164,6 +164,8 @@ async def persist_stream_message(
                 crawl_obj = None
 
             processed_count = getattr(crawl_obj, "pages_processed", 1) or 1
+            discovered_count = getattr(crawl_obj, "pages_discovered", 0) or 0
+            failed_count = getattr(crawl_obj, "pages_failed", 0) or 0
             config_dict = getattr(crawl_obj, "config", {}) or {}
             max_pages_cfg = config_dict.get("max_pages", 15) if isinstance(config_dict, dict) else 15
             calc_progress = min(0.95, round(processed_count / max_pages_cfg, 2)) if max_pages_cfg > 0 else 0.5
@@ -183,6 +185,38 @@ async def persist_stream_message(
                 dedupe_key=persistence_event_key(stream_name, message_id),
                 redis=redis,
             )
+            # The console patches progress in place on crawl.progress and
+            # reloads findings on finding.available; neither was ever
+            # emitted before (Phase 1 findings P2-11/C-10).
+            await append_crawl_event(
+                session,
+                crawl_uuid,
+                "crawl.progress",
+                {
+                    "crawl_id": crawl_id,
+                    "status": "running",
+                    "pages_discovered": discovered_count,
+                    "pages_processed": processed_count,
+                    "pages_failed": failed_count,
+                    "progress": calc_progress,
+                    "latest_url": payload.get("url"),
+                },
+                dedupe_key=persistence_event_key(stream_name, message_id) + ":progress",
+                redis=redis,
+            )
+            for finding_id in new_finding_ids or []:
+                await append_crawl_event(
+                    session,
+                    crawl_uuid,
+                    "finding.available",
+                    {
+                        "crawl_id": crawl_id,
+                        "finding_id": finding_id,
+                        "status": "open",
+                    },
+                    dedupe_key=persistence_event_key(stream_name, message_id) + f":finding:{finding_id}",
+                    redis=redis,
+                )
     elif stream_name == telemetry_stream:
         await telemetry_processor(session, crawl_id, payload)
         await append_crawl_event(
@@ -191,6 +225,7 @@ async def persist_stream_message(
             "telemetry.updated",
             {"crawl_id": crawl_id},
             dedupe_key=persistence_event_key(stream_name, message_id),
+            redis=redis,
         )
     elif stream_name == dead_letter_stream:
         await dead_letter_processor(session, crawl_id, payload)
@@ -200,6 +235,7 @@ async def persist_stream_message(
             "dlq.updated",
             {"crawl_id": crawl_id},
             dedupe_key=persistence_event_key(stream_name, message_id),
+            redis=redis,
         )
 
 
@@ -302,7 +338,7 @@ async def auto_consolidate_if_drained(
 
         crawl_uuid = uuid.UUID(crawl_id) if len(crawl_id) == 36 else uuid.uuid5(uuid.NAMESPACE_DNS, crawl_id)
         async with session_factory() as session:
-            await consolidate_crawl(session, crawl_uuid, crawl_id)
+            await consolidate_crawl(session, crawl_uuid, crawl_id, redis=redis)
         log.info(
             "[PERSIST] Crawl %s tasks and results drained. Auto-consolidated successfully.",
             crawl_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections import defaultdict
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,9 +27,24 @@ url_rules_router = APIRouter()
 
 
 async def _crawl(db: AsyncSession, crawl_id: str) -> Crawl:
-    return (
+    """Return the crawl or raise 404 (unknown crawls are 404 everywhere)."""
+    crawl = (
         await db.execute(select(Crawl).where(Crawl.id == resolve_crawl_uuid(crawl_id)))
-    ).scalar_one()
+    ).scalar_one_or_none()
+    if crawl is None:
+        raise HTTPException(status_code=404, detail=f"Crawl '{crawl_id}' not found.")
+    return crawl
+
+
+async def _require_crawl(db: AsyncSession, crawl_id: str) -> uuid.UUID:
+    """Return the crawl UUID or raise 404 for an unknown crawl."""
+    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    exists = (
+        await db.execute(select(Crawl.id).where(Crawl.id == crawl_uuid))
+    ).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(status_code=404, detail=f"Crawl '{crawl_id}' not found.")
+    return crawl_uuid
 
 
 @router.get("/{crawl_id}/paths")
@@ -72,31 +88,92 @@ async def contacts(
     source_page_id: int | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    crawl_uuid = resolve_crawl_uuid(crawl_id)
-    query = select(PageContact).join(Page).where(Page.crawl_id == crawl_uuid)
-    if type != "all":
-        query = query.where(PageContact.kind == type)
-    if search:
-        query = query.where(PageContact.value.ilike(f"%{search}%"))
-    if source_page_id is not None:
-        query = query.where(PageContact.page_id == source_page_id)
-    query = query.order_by(PageContact.value, PageContact.id).offset((page - 1) * limit).limit(limit)
-    rows = (await db.execute(query)).scalars().all()
-    grouped: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        grouped.setdefault(row.value, {"value": row.value, "source_pages": []})
-        grouped[row.value]["source_pages"].append(
-            {"page_id": row.page_id}
-        )
-    values = list(grouped.values())
+    crawl_uuid = await _require_crawl(db, crawl_id)
+
+    def _base_filters(query):
+        if type != "all":
+            query = query.where(PageContact.kind == type)
+        if search:
+            query = query.where(PageContact.value.ilike(f"%{search}%"))
+        if source_page_id is not None:
+            query = query.where(PageContact.page_id == source_page_id)
+        return query
+
     if unique:
-        values = values[:]
+        # Real dedup: one row per (kind, value) with every source page.
+        grouped_query = _base_filters(
+            select(
+                PageContact.kind,
+                PageContact.value,
+                func.count(PageContact.id).label("occurrences"),
+            )
+            .join(Page)
+            .where(Page.crawl_id == crawl_uuid)
+            .group_by(PageContact.kind, PageContact.value)
+            .order_by(PageContact.value, PageContact.kind)
+        )
+        total = (
+            await db.execute(select(func.count()).select_from(grouped_query.subquery()))
+        ).scalar_one()
+        rows = (
+            await db.execute(grouped_query.offset((page - 1) * limit).limit(limit))
+        ).all()
+        pairs = [(kind, value) for kind, value, _ in rows]
+        source_pages: dict[tuple[str, str], list[int]] = {pair: [] for pair in pairs}
+        if pairs:
+            from sqlalchemy import tuple_ as _tuple
+
+            page_rows = (
+                await db.execute(
+                    _base_filters(
+                        select(PageContact.kind, PageContact.value, PageContact.page_id)
+                        .join(Page)
+                        .where(Page.crawl_id == crawl_uuid)
+                        .where(_tuple(PageContact.kind, PageContact.value).in_(pairs))
+                    )
+                )
+            ).all()
+            for kind, value, page_id in page_rows:
+                if (kind, value) in source_pages:
+                    source_pages[(kind, value)].append(page_id)
+        values = [
+            {
+                "value": value,
+                "kind": kind,
+                "occurrences": occurrences,
+                "source_pages": [{"page_id": pid} for pid in source_pages[(kind, value)]],
+            }
+            for kind, value, occurrences in rows
+        ]
+    else:
+        base = _base_filters(
+            select(PageContact).join(Page).where(Page.crawl_id == crawl_uuid)
+        )
+        total = (
+            await db.execute(select(func.count()).select_from(base.subquery()))
+        ).scalar_one()
+        rows = (
+            await db.execute(
+                base.order_by(PageContact.value, PageContact.id)
+                .offset((page - 1) * limit)
+                .limit(limit)
+            )
+        ).scalars().all()
+        grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            entry = grouped.setdefault(
+                (row.kind, row.value),
+                {"value": row.value, "kind": row.kind, "source_pages": []},
+            )
+            entry["source_pages"].append({"page_id": row.page_id})
+        values = list(grouped.values())
     return {
         "crawl_id": crawl_id,
-        "total": len(values),
+        # DB total across all pages, not the size of this page (P2-2).
+        "total": total,
         "contacts": values,
-        "emails": [item for item in values if type in {"all", "email"}],
-        "phones": [item for item in values if type in {"all", "phone"}],
+        "emails": [item for item in values if item.get("kind") == "email"],
+        "phones": [item for item in values if item.get("kind") == "phone"],
         "page": page,
         "limit": limit,
     }
@@ -110,16 +187,20 @@ async def search_pages(
     limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
-    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    crawl_uuid = await _require_crawl(db, crawl_id)
     term = f"%{q}%"
     query = select(Page).where(
         Page.crawl_id == crawl_uuid,
         or_(Page.url.ilike(term), Page.canonical_url.ilike(term), Page.summary.ilike(term)),
     )
+    # Total is the full match count, not the size of this page (P2-3).
+    total = (
+        await db.execute(select(func.count()).select_from(query.subquery()))
+    ).scalar_one()
     rows = (await db.execute(query.order_by(Page.url).offset((page - 1) * limit).limit(limit))).scalars().all()
     return {
         "query": q,
-        "total": len(rows),
+        "total": total,
         "results": [
             {
                 "page_id": row.id,
@@ -140,7 +221,7 @@ async def page_links(
     direction: str = Query("all", pattern="^(incoming|outgoing|all)$"),
     db: AsyncSession = Depends(get_db),
 ):
-    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    crawl_uuid = await _require_crawl(db, crawl_id)
     outgoing = []
     incoming = []
     if direction in {"outgoing", "all"}:
@@ -179,7 +260,7 @@ async def page_links(
 
 @router.get("/{crawl_id}/failures")
 async def failures(crawl_id: str, db: AsyncSession = Depends(get_db)):
-    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    crawl_uuid = await _require_crawl(db, crawl_id)
     rows = (await db.execute(select(DeadLetterTask).where(DeadLetterTask.crawl_id == crawl_uuid))).scalars().all()
     return {
         "total": len(rows),
@@ -198,7 +279,7 @@ async def failures(crawl_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/{crawl_id}/statistics")
 async def statistics(crawl_id: str, db: AsyncSession = Depends(get_db)):
-    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    crawl_uuid = await _require_crawl(db, crawl_id)
     inventory = (await db.execute(select(UrlInventory).where(UrlInventory.crawl_id == crawl_uuid))).scalars().all()
     pages = (await db.execute(select(Page).where(Page.crawl_id == crawl_uuid))).scalars().all()
     return {
@@ -239,12 +320,19 @@ async def _contact_count(db: AsyncSession, crawl_uuid, kind: str) -> int:
 
 @router.get("/{crawl_id}/pages/{page_id}/metadata")
 async def page_metadata(crawl_id: str, page_id: int, db: AsyncSession = Depends(get_db)):
+    crawl_uuid = await _require_crawl(db, crawl_id)
     row = (
         await db.execute(
-            select(Page).where(Page.crawl_id == resolve_crawl_uuid(crawl_id), Page.id == page_id)
+            select(Page).where(Page.crawl_id == crawl_uuid, Page.id == page_id)
         )
-    ).scalar_one()
-    html_available = bool((row.metadata_ or {}).get("html_file_id"))
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Page {page_id} not found for crawl '{crawl_id}'.",
+        )
+    html_file_id = getattr(row, "html_file_id", None) or (row.metadata_ or {}).get("html_file_id")
+    html_available = bool(html_file_id)
     return {
         "page_id": row.id,
         "url": row.url,
@@ -261,7 +349,8 @@ async def page_metadata(crawl_id: str, page_id: int, db: AsyncSession = Depends(
 
 @router.get("/{crawl_id}/artifacts")
 async def artifacts(crawl_id: str, type: str | None = None, page_id: int | None = None, db: AsyncSession = Depends(get_db)):
-    query = select(Page).where(Page.crawl_id == resolve_crawl_uuid(crawl_id))
+    crawl_uuid = await _require_crawl(db, crawl_id)
+    query = select(Page).where(Page.crawl_id == crawl_uuid)
     if page_id is not None:
         query = query.where(Page.id == page_id)
     pages = (await db.execute(query)).scalars().all()
@@ -269,7 +358,7 @@ async def artifacts(crawl_id: str, type: str | None = None, page_id: int | None 
     for row in pages:
         values = [
             ("markdown", row.markdown_file_id),
-            ("html", (row.metadata_ or {}).get("html_file_id")),
+            ("html", getattr(row, "html_file_id", None) or (row.metadata_ or {}).get("html_file_id")),
             ("screenshot", row.screenshot_file_id),
         ]
         result.extend(

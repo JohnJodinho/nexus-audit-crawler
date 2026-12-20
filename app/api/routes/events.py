@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import asyncpg
-from fastapi import APIRouter, Header, HTTPException, Query, status
+from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -253,9 +253,21 @@ def _cursor_expired(cursor: int | None, earliest_id: int | None) -> bool:
     )
 
 
-@router.get("/events", tags=["Events"])
-@router.get("/crawls/{crawl_id}/events", tags=["Events"])
-@router.get("/crawls/{crawl_id}/events/stream", tags=["Events"])
+# The handlers below return a live ``text/event-stream``; the OpenAPI
+# ``responses`` override below is what makes that visible in the contract.
+# Previously the schema advertised ``application/json`` 200 responses for
+# these paths, which no client can ever receive (Phase 1 finding P1-1).
+_SSE_RESPONSES = {
+    200: {
+        "description": "Server-sent events stream.",
+        "content": {"text/event-stream": {"schema": {"type": "string"}}},
+    }
+}
+
+
+@router.get("/events", tags=["Events"], responses=_SSE_RESPONSES)
+@router.get("/crawls/{crawl_id}/events", tags=["Events"], responses=_SSE_RESPONSES)
+@router.get("/crawls/{crawl_id}/events/stream", tags=["Events"], responses=_SSE_RESPONSES)
 async def stream_crawl_events(
     crawl_id: str | None = None,
     last_event_id: str | None = Header(None, alias="Last-Event-ID"),

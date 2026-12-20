@@ -48,7 +48,7 @@ async def get_crawl_status(
             workers_done = bool(await redis.get(f"crawl:{crawl_id}:control:workers_done"))
             if workers_done and (crawl.pages_processed or 0) > 0:
                 from app.consolidation import consolidate_crawl
-                await consolidate_crawl(db, crawl_uuid, crawl_id)
+                await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
                 res = await db.execute(crawl_stmt)
                 crawl = res.scalar_one_or_none()
         except Exception:

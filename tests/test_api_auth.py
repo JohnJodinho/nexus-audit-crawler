@@ -147,7 +147,9 @@ async def test_login_returns_short_lived_token_for_valid_credentials(
     assert response.status_code == 200
     result = response.json()
     assert result["token_type"] == "bearer"
-    assert result["expires_in"] == 900
+    # Canonical token lifetime is 3600 s (code + OpenAPI); the old 900 s
+    # value here encoded the stale docs (Phase 1 finding P1-5).
+    assert result["expires_in"] == 3600
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["pragma"] == "no-cache"
     principal = await _authenticate(result["access_token"])

@@ -77,6 +77,7 @@ async def cancel_crawl(
         crawl_uuid,
         "crawl.status_changed",
         {"crawl_id": crawl_id, "from": prev_status, "to": "cancelled"},
+        redis=redis,
     )
     await db.commit()
 
@@ -129,6 +130,7 @@ async def pause_crawl(
         crawl_uuid,
         "crawl.status_changed",
         {"crawl_id": crawl_id, "from": prev_status, "to": "paused"},
+        redis=redis,
     )
     await db.commit()
 
@@ -181,6 +183,7 @@ async def resume_crawl(
         crawl_uuid,
         "crawl.status_changed",
         {"crawl_id": crawl_id, "from": prev_status, "to": "running"},
+        redis=redis,
     )
     await db.commit()
 
@@ -203,7 +206,9 @@ async def trigger_consolidation(
 ):
     """
     Explicitly trigger post-crawl consolidation and health scorecard rollup.
-    Computes site scorecard metrics and transitions status to 'completed'.
+    Computes site scorecard metrics and transitions status to 'finished'
+    (the single terminal spelling used by the database and every other
+    response; previously this endpoint returned 'completed').
     """
     crawl_uuid = resolve_crawl_uuid(crawl_id)
     stmt = select(Crawl).where(Crawl.id == crawl_uuid)
@@ -219,7 +224,7 @@ async def trigger_consolidation(
     prev_status = crawl.status
 
     # Run consolidation engine
-    report = await consolidate_crawl(db, crawl_uuid, crawl_id)
+    report = await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
 
     # Release seed lock
     seed_fp = get_fingerprint(canonicalize_url(crawl.target_url))
@@ -229,7 +234,7 @@ async def trigger_consolidation(
         crawl_id=crawl_id,
         action="consolidated",
         previous_status=prev_status,
-        current_status="completed",
+        current_status="finished",
         message=f"Crawl '{crawl_id}' consolidated successfully.",
         details=report,
     )
@@ -261,16 +266,6 @@ async def retry_failed_tasks(
     dlq_res = await db.execute(dlq_stmt)
     failed_tasks = dlq_res.scalars().all()
 
-    if not failed_tasks:
-        return CrawlControlResponse(
-            crawl_id=crawl_id,
-            action="retried_failed",
-            previous_status=crawl.status,
-            current_status=crawl.status,
-            message=f"No failed tasks found in DLQ for crawl '{crawl_id}'.",
-            details={"requeued_count": 0},
-        )
-
     _tasks_stream = tasks_key(crawl_id)
     requeued = 0
 
@@ -285,9 +280,40 @@ async def retry_failed_tasks(
         requeued += 1
         await db.delete(ft)
 
+    # 2. Drain the Redis DLQ stream as well. Previously retry-failed only
+    #    requeued Postgres DLQ rows, while the persistence worker also
+    #    consumes the Redis DLQ stream, so stream entries were never retried.
+    #    Entries are read with XRANGE (no consumer-group claim) and removed
+    #    with XDEL only after they are re-published.
+    try:
+        stream_entries = await redis.xrange(dlq_key(crawl_id))
+    except Exception as exc:
+        log.warning("[RETRY] Could not read Redis DLQ stream for %s: %s", crawl_id, exc)
+        stream_entries = []
+    for message_id, fields in stream_entries:
+        task_data = {str(k): str(v) for k, v in (fields or {}).items()}
+        task_data.setdefault("url", task_data.get("url") or "")
+        if not task_data.get("url"):
+            continue
+        task_data["retry_count"] = "0"
+        task_data.setdefault("domain", crawl.target_domain)
+        await redis.xadd(_tasks_stream, task_data)
+        await redis.xdel(dlq_key(crawl_id), message_id)
+        requeued += 1
+
+    if not failed_tasks and not stream_entries:
+        return CrawlControlResponse(
+            crawl_id=crawl_id,
+            action="retried_failed",
+            previous_status=crawl.status,
+            current_status=crawl.status,
+            message=f"No failed tasks found in DLQ for crawl '{crawl_id}'.",
+            details={"requeued_count": 0},
+        )
+
     # Adjust crawl counters and status
     crawl.pages_failed = max(0, crawl.pages_failed - requeued)
-    if crawl.status in ("completed", "cancelled"):
+    if crawl.status in ("finished", "cancelled"):
         crawl.status = "running"
 
     await append_crawl_event(
@@ -295,6 +321,7 @@ async def retry_failed_tasks(
         crawl_uuid,
         "crawl.tasks_retried",
         {"crawl_id": crawl_id, "requeued_count": requeued},
+        redis=redis,
     )
     await db.commit()
 

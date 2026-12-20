@@ -50,6 +50,7 @@ from app.redis_client import (
     ensure_consumer_group,
     lock_key,
     queued_key,
+    redacted_redis_url,
     release_domain_slot,
     reserve_page_ticket,
     tasks_key,
@@ -501,7 +502,7 @@ async def main() -> None:
     log.info("=" * 70)
     log.info("Enterprise AI Audit Crawler -- Distributed Worker")
     log.info("=" * 70)
-    log.info("Redis URL:        %s", settings.REDIS_URL)
+    log.info("Redis URL:        %s", redacted_redis_url(settings.REDIS_URL))
     log.info("Crawl ID:         %s", CRAWL_ID)
     log.info("Worker count:     %d", WORKER_COUNT)
     log.info("Max depth:        %d", MAX_DEPTH)

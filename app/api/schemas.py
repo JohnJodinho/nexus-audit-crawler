@@ -235,6 +235,15 @@ class CrawlTelemetryResponse(BaseModel):
     total_dropped: int
     dropped_reasons: List[TelemetryReasonCount]
     recent_events: List[Dict[str, Any]] = Field(default_factory=list)
+    # Aliases for the keys the console Operations page reads (Phase 1 P1-2).
+    # Canonical names stay total_dropped/dropped_reasons/recent_events; these
+    # fields carry the same values under the frontend-expected names.
+    total_dropped_links: int = 0
+    reason_counts: List[TelemetryReasonCount] = Field(default_factory=list)
+    reasons: List[TelemetryReasonCount] = Field(default_factory=list)
+    events: List[Dict[str, Any]] = Field(default_factory=list)
+    count: int = 0
+    total: int = 0
 
 
 class DLQItem(BaseModel):
@@ -249,6 +258,9 @@ class CrawlDLQResponse(BaseModel):
     crawl_id: str
     total_failed_tasks: int
     items: List[DLQItem]
+    # Aliases for the keys the console Operations page reads (Phase 1 P1-2).
+    count: int = 0
+    total: int = 0
 
 
 class GraphNode(BaseModel):

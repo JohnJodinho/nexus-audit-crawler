@@ -39,6 +39,18 @@ async def list_pages(
     """
     crawl_uuid = resolve_crawl_uuid(crawl_id)
 
+    # Unknown crawl is 404, not an empty page (P1-3 unification).
+    from app.models.schema import Crawl
+
+    crawl_row = (
+        await db.execute(select(Crawl.id).where(Crawl.id == crawl_uuid))
+    ).scalar_one_or_none()
+    if crawl_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Crawl '{crawl_id}' not found.",
+        )
+
     # Base query for pages
     stmt = select(Page).where(Page.crawl_id == crawl_uuid)
 

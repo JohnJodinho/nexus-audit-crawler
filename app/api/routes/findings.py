@@ -9,11 +9,12 @@ from __future__ import annotations
 import math
 from typing import Optional
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, resolve_crawl_uuid
+from app.api.deps import get_db, get_redis, resolve_crawl_uuid
 from app.api.event_log import append_crawl_event
 from app.api.schemas import (
     AuditFindingResponse,
@@ -40,6 +41,18 @@ async def list_findings(
     Retrieve paginated audit findings for a specific crawl with optional classification filters.
     """
     crawl_uuid = resolve_crawl_uuid(crawl_id)
+
+    # Unknown crawl is 404, not an empty page (P1-3 unification).
+    from app.models.schema import Crawl
+
+    crawl_row = (
+        await db.execute(select(Crawl.id).where(Crawl.id == crawl_uuid))
+    ).scalar_one_or_none()
+    if crawl_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Crawl '{crawl_id}' not found.",
+        )
 
     # Base query
     stmt = select(AuditFinding).where(AuditFinding.crawl_id == crawl_uuid)
@@ -136,6 +149,7 @@ async def update_finding_status(
     finding_id: str,
     payload: FindingUpdateRequest,
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """
     Update finding review status (Phase 5 decision write path: open, approved, rejected, pending_review).
@@ -162,6 +176,7 @@ async def update_finding_status(
         crawl_uuid,
         "finding.status_changed",
         {"crawl_id": crawl_id, "finding_id": finding_id, "status": payload.status},
+        redis=redis,
     )
     await db.commit()
 
