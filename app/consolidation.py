@@ -221,6 +221,22 @@ async def consolidate_crawl(
         pages_discovered = max(pages_discovered, stored_discovered)
         consolidation_report["pages_discovered"] = pages_discovered
 
+        # N4: never overwrite the live pages_processed counter with the
+        # Page-row count taken in §1. The counter is incremented by the
+        # persistence worker as each result lands; the row count is a
+        # snapshot at a different instant and can be *lower* — a
+        # duplicate result message increments the counter twice for one
+        # upserted Page row, and a count taken mid-flight misses pages
+        # not yet persisted. Live, consolidation reset the counter 2 -> 1
+        # while the console was showing 2 processed. The final count is
+        # the max of the two, so it never drops below either source.
+        try:
+            stored_processed = int(getattr(crawl_obj, "pages_processed", 0) or 0)
+        except (TypeError, ValueError):
+            stored_processed = 0
+        pages_processed = max(pages_processed, stored_processed)
+        consolidation_report["pages_processed"] = pages_processed
+
         await session.execute(
             update(Crawl)
             .where(Crawl.id == crawl_uuid)

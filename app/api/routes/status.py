@@ -60,7 +60,15 @@ async def get_crawl_status(
         crawl.status = "finished"
     elif crawl.status not in ("finished", "completed", "failed", "cancelled"):
         try:
-            if workers_done and (crawl.pages_processed or 0) > 0:
+            # N4: workers_done alone is NOT a drain signal — it means the
+            # spider finished producing results, not that persistence
+            # finished consuming them. Consolidate only once the shared
+            # drain gate holds (flag + task/persistence streams drained +
+            # no locks), or a routine poll finalises the crawl while pages
+            # are still unread in the results stream.
+            from app.persistence_support import crawl_fully_drained
+
+            if await crawl_fully_drained(redis, crawl_id):
                 from app.consolidation import consolidate_crawl
                 await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
                 res = await db.execute(crawl_stmt)

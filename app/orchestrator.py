@@ -45,14 +45,11 @@ from app.redis_client import (
     MAX_RETRIES,
     PEL_TIMEOUT_MS,
     consumer_group_name,
-    persist_consumer_group_name,
     create_redis_pool,
     dlq_key,
     ensure_consumer_group,
     queued_key,
     tasks_key,
-    results_key,
-    telemetry_key,
 )
 from app.utils.utilities import _route_to_dlq, get_fingerprint, canonicalize_url
 from app.utils.flush_state import flush_crawl, flush_all
@@ -346,40 +343,23 @@ async def evaluate_crawl_completion(redis: aioredis.Redis, crawl_id: str) -> boo
     """
     Evaluate whether a crawl run has completed traversal and persistence.
 
-    Conditions:
-    1. Redis task stream has no pending tasks (PEL == 0 and unread tasks == 0).
-    2. Active processing locks for the crawl are 0.
-    3. Persistence consumer groups for results, DLQ, and telemetry have 0 pending lag.
+    This is the janitor's view of the one shared drain gate
+    (``app.persistence_support.crawl_fully_drained``): ``workers_done``
+    set, the task stream fully consumed (pending and unread lag), no
+    active processing locks, and the persistence groups on the results,
+    telemetry and DLQ streams fully consumed (pending and unread lag).
+
+    ``workers_done`` alone is NOT enough — it means the spider finished
+    *producing* results, not that persistence finished *consuming* them
+    (live bug N4, 20 Dec 2026: a status poll consolidated a crawl after
+    only 1 of 6 pages had landed). Checking ``XPENDING`` alone is not
+    enough either: it misses messages never yet delivered (unread lag).
     """
-    _tasks_stream = tasks_key(crawl_id)
-    _group = consumer_group_name(crawl_id)
+    # Local import: persistence_support imports app.api.deps, which the
+    # orchestrator CLI entry point must not pull in at module load.
+    from app.persistence_support import crawl_fully_drained
 
-    # 1. Check task stream
-    try:
-        pending_info = await redis.xpending(_tasks_stream, _group)
-        pending_count = pending_info.get("pending", 0) if isinstance(pending_info, dict) else 0
-        if pending_count > 0:
-            return False
-    except Exception:
-        # Group not created yet or no stream
-        return False
-
-    # 2. Check active domain processing locks
-    lock_keys = [k async for k in redis.scan_iter(f"crawl:{crawl_id}:lock:processing:*")]
-    if lock_keys:
-        return False
-
-    # 3. Check persistence consumer lag
-    persist_group = persist_consumer_group_name(crawl_id)
-    for stream_name in (results_key(crawl_id), dlq_key(crawl_id), telemetry_key(crawl_id)):
-        try:
-            p_info = await redis.xpending(stream_name, persist_group)
-            if isinstance(p_info, dict) and p_info.get("pending", 0) > 0:
-                return False
-        except Exception:
-            pass
-
-    return True
+    return await crawl_fully_drained(redis, crawl_id)
 
 
 async def run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None = None) -> Optional[dict]:

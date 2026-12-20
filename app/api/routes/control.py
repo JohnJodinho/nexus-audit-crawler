@@ -19,6 +19,7 @@ from app.api.deps import get_db, get_redis, resolve_crawl_uuid
 from app.api.event_log import append_crawl_event
 from app.api.schemas import CrawlControlResponse
 from app.consolidation import consolidate_crawl
+from app.crawl_progress import TERMINAL_STATUSES
 from app.models.schema import Crawl, DeadLetterTask
 from app.redis_client import (
     dlq_key,
@@ -222,6 +223,25 @@ async def trigger_consolidation(
         )
 
     prev_status = crawl.status
+
+    # N4: a manual consolidate must not finalise a crawl whose results
+    # are still draining — that is exactly how the premature finish
+    # happened. Refuse while the shared drain gate is false. A crawl
+    # that is already terminal may be re-consolidated (idempotent
+    # re-finalisation, as before); the gate only guards live crawls.
+    if prev_status not in TERMINAL_STATUSES:
+        from app.persistence_support import crawl_fully_drained
+
+        if not await crawl_fully_drained(redis, crawl_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Crawl '{crawl_id}' is still draining: the spider has "
+                    "finished but not all pages and findings have been "
+                    "persisted yet. Consolidation runs automatically once "
+                    "the crawl is fully drained."
+                ),
+            )
 
     # Run consolidation engine
     report = await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
