@@ -32,7 +32,11 @@ from sqlalchemy import select
 from app.api.app import create_app
 from app.api.auth import Principal, require_authenticated_principal
 from app.api.deps import get_db, get_redis, resolve_crawl_uuid
+from app.api.finding_response import fetch_page_urls, finding_response
+from app.api.routes.control import cancel_crawl, pause_crawl, resume_crawl
+from app.consolidation import consolidate_crawl
 from app.models.schema import AuditFinding, Crawl, Page, PageContact
+from app.orchestrator import _run_crawl_consolidation
 
 
 # ---------------------------------------------------------------------------
@@ -778,3 +782,290 @@ async def test_global_rate_limit_fails_open_when_redis_down(monkeypatch):
     transport = ASGITransport(app=middleware)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         assert (await ac.get("/api/crawls")).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Follow-up fix-up (20 Dec 2026): crawl.status_changed payload must carry
+# the new status, and canonical page_url / findings_count response fields.
+# The console reads data.status for its in-place status patch and
+# page_url ?? url / findings_count ?? finding_counts.total, so without
+# these fields the canonical paths never fire.
+# ---------------------------------------------------------------------------
+
+
+def _crawl_in_status(crawl_uuid, status_value: str) -> Crawl:
+    return Crawl(
+        id=crawl_uuid,
+        target_url="https://example.com",
+        target_domain="example.com",
+        status=status_value,
+    )
+
+
+def _status_changed_payloads(mock_append) -> list:
+    return [
+        call.args[3]
+        for call in mock_append.call_args_list
+        if call.args[2] == "crawl.status_changed"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint,from_status,to_status",
+    [
+        (pause_crawl, "running", "paused"),
+        (resume_crawl, "paused", "running"),
+        (cancel_crawl, "running", "cancelled"),
+    ],
+)
+async def test_control_status_changed_carries_status(endpoint, from_status, to_status):
+    """Control endpoints: crawl.status_changed payload includes status == to."""
+    crawl_id = "test-crawl-01"
+    crawl_uuid = resolve_crawl_uuid(crawl_id)
+    crawl = _crawl_in_status(crawl_uuid, from_status)
+
+    session = AsyncMock()
+    session.add = MagicMock()
+    session.commit = AsyncMock()
+    session.flush = AsyncMock()
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = crawl
+    session.execute.return_value = res
+
+    redis = AsyncMock()
+
+    with patch(
+        "app.api.routes.control.append_crawl_event", new_callable=AsyncMock
+    ) as mock_append:
+        result = await endpoint(crawl_id, db=session, redis=redis)
+
+    assert result.current_status == to_status
+    payloads = _status_changed_payloads(mock_append)
+    assert len(payloads) == 1
+    assert payloads[0] == {
+        "crawl_id": crawl_id,
+        "from": from_status,
+        "to": to_status,
+        "status": to_status,
+    }
+
+
+@pytest.mark.asyncio
+async def test_consolidation_status_changed_carries_status():
+    """consolidate_crawl: crawl.status_changed payload includes status == finished."""
+    crawl_uuid = uuid.uuid4()
+    crawl_id = "test-crawl-01"
+    mock_session = AsyncMock()
+
+    mock_pages_res = MagicMock()
+    mock_pages_res.scalar_one.return_value = 2
+    mock_failed_res = MagicMock()
+    mock_failed_res.scalar_one.return_value = 0
+    mock_dropped_res = MagicMock()
+    mock_dropped_res.scalar_one.return_value = 1
+    mock_contacts_res = MagicMock()
+    mock_contacts_res.all.return_value = [
+        ("email", "info@example.com", 2),
+        ("phone", "+1234567890", 1),
+    ]
+    meta = {
+        "seo": {
+            "title": "Home",
+            "meta_description": "Welcome home",
+            "schema_types": ["Organization"],
+            "headings": {"h1_count": 1},
+            "images": {"total": 4, "missing_alt": 1},
+        },
+        "security": {"security_score": 80, "missing_headers": []},
+    }
+    mock_pages_data_res = MagicMock()
+    mock_pages_data_res.all.return_value = [
+        (1, "https://example.com", meta),
+        (2, "https://example.com/about", meta),
+    ]
+    mock_links_res = MagicMock()
+    mock_links_res.all.return_value = [(1, "https://example.com/#section")]
+    mock_crawl_res = MagicMock()
+    mock_crawl_res.scalar_one_or_none.return_value = Crawl(
+        id=crawl_uuid,
+        target_url="https://example.com",
+        status="running",
+        config={"crawl_id": crawl_id},
+    )
+    mock_session.execute.side_effect = [
+        mock_pages_res,
+        mock_failed_res,
+        mock_dropped_res,
+        mock_contacts_res,
+        mock_pages_data_res,
+        mock_links_res,
+        mock_crawl_res,
+        MagicMock(),  # update Crawl
+        MagicMock(),  # insert crawl.status_changed event
+        MagicMock(),  # pg_notify wake-up (status_changed)
+        MagicMock(),  # insert crawl.completed event
+        MagicMock(),  # pg_notify wake-up (completed)
+    ]
+
+    with patch(
+        "app.consolidation.append_crawl_event", new_callable=AsyncMock
+    ) as mock_append:
+        await consolidate_crawl(mock_session, crawl_uuid, crawl_id)
+
+    payloads = _status_changed_payloads(mock_append)
+    assert len(payloads) == 1
+    assert payloads[0]["from"] == "running"
+    assert payloads[0]["to"] == "finished"
+    assert payloads[0]["status"] == "finished"
+
+
+class _FakeSessionCM:
+    """Minimal async context manager yielding a canned session."""
+
+    def __init__(self, session):
+        self.session = session
+
+    async def __aenter__(self):
+        return self.session
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_consolidating_status_changed_carries_status():
+    """_run_crawl_consolidation: the -> consolidating transition carries status."""
+    crawl_uuid = uuid.uuid4()
+    crawl_id = str(crawl_uuid)
+    crawl = _crawl_in_status(crawl_uuid, "running")
+
+    session = AsyncMock()
+    session.add = MagicMock()
+    session.commit = AsyncMock()
+    session.flush = AsyncMock()
+    res = MagicMock()
+    res.scalar_one_or_none.return_value = crawl
+    session.execute.return_value = res
+
+    with (
+        patch(
+            "app.orchestrator.async_session_factory",
+            return_value=_FakeSessionCM(session),
+        ),
+        patch(
+            "app.orchestrator.append_crawl_event", new_callable=AsyncMock
+        ) as mock_append,
+        patch(
+            "app.orchestrator.consolidate_crawl",
+            new_callable=AsyncMock,
+            return_value={},
+        ),
+    ):
+        await _run_crawl_consolidation(crawl_id, redis=AsyncMock())
+
+    payloads = _status_changed_payloads(mock_append)
+    assert len(payloads) == 1
+    assert payloads[0] == {
+        "crawl_id": crawl_id,
+        "from": "running",
+        "to": "consolidating",
+        "status": "consolidating",
+    }
+
+
+@pytest.mark.asyncio
+async def test_finding_response_page_url_from_page_row():
+    """page_url comes from the page row; falls back to the finding url."""
+    crawl_uuid = uuid.uuid4()
+    f = AuditFinding(
+        id="1:seo.missing_h1",
+        rule_id="seo.missing_h1",
+        crawl_id=crawl_uuid,
+        page_id=1,
+        url="https://example.com/finding-url",
+        category="seo",
+        severity="critical",
+        canvas_zone="head",
+        explanation="No H1 found",
+        evidence={},
+        status="open",
+        detected_at=datetime.datetime.now(datetime.UTC),
+    )
+
+    joined = finding_response(f, {1: "https://example.com/page-url"})
+    assert joined.url == "https://example.com/finding-url"
+    assert joined.page_url == "https://example.com/page-url"
+
+    missing_page = finding_response(f, {})
+    assert missing_page.page_url == "https://example.com/finding-url"
+
+
+@pytest.mark.asyncio
+async def test_fetch_page_urls_batches_one_query():
+    """fetch_page_urls returns {page_id: url} from a single execute."""
+    session = AsyncMock()
+    res = MagicMock()
+    res.all.return_value = [(1, "https://example.com/"), (2, "https://example.com/about")]
+    session.execute.return_value = res
+
+    assert await fetch_page_urls(session, [1, 2, 2, None]) == {
+        1: "https://example.com/",
+        2: "https://example.com/about",
+    }
+    session.execute.assert_called_once()
+
+    assert await fetch_page_urls(session, []) == {}
+    assert session.execute.call_count == 1  # no query for empty input
+
+
+@pytest.mark.asyncio
+async def test_list_pages_findings_count_matches_total(
+    client: AsyncClient, mock_db_session: AsyncMock
+):
+    """PageSummaryItem.findings_count equals finding_counts['total']."""
+    crawl_id = "test-crawl-01"
+    crawl_uuid = resolve_crawl_uuid(crawl_id)
+
+    p1 = Page(
+        id=1,
+        crawl_id=crawl_uuid,
+        url="https://example.com/",
+        canonical_url="https://example.com",
+        status_code=200,
+        markdown_file_id="md_123",
+        markdown_byte_size=3000,
+        markdown_token_count=750,
+    )
+    findings = [
+        AuditFinding(
+            id=f"1:seo.rule{i}",
+            rule_id=f"seo.rule{i}",
+            category="seo",
+            severity="critical" if i == 0 else "warning",
+            canvas_zone="head",
+            explanation=f"Issue {i}",
+            evidence={},
+            status="open",
+        )
+        for i in range(2)
+    ]
+    p1.findings = findings
+
+    mock_crawl_res = MagicMock()
+    mock_crawl_res.scalar_one_or_none.return_value = crawl_uuid
+    mock_count_res = MagicMock()
+    mock_count_res.scalar_one.return_value = 1
+    mock_pages_res = MagicMock()
+    mock_pages_res.scalars.return_value.all.return_value = [p1]
+    mock_db_session.execute.side_effect = [
+        mock_crawl_res,
+        mock_count_res,
+        mock_pages_res,
+    ]
+
+    resp = await client.get(f"/api/crawls/{crawl_id}/pages")
+    assert resp.status_code == 200
+    item = resp.json()["pages"][0]
+    assert item["finding_counts"]["total"] == 2
+    assert item["findings_count"] == 2

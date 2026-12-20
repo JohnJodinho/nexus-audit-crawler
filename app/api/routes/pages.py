@@ -15,13 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_db, resolve_crawl_uuid
+from app.api.finding_response import finding_response
 from app.api.schemas import (
-    AuditFindingResponse,
     PageDetailResponse,
     PageSummaryItem,
     PaginatedPagesResponse,
 )
-from app.models.schema import AuditFinding, Page
+from app.models.schema import Page
 
 router = APIRouter()
 
@@ -105,6 +105,7 @@ async def list_pages(
                 markdown_byte_size=p.markdown_byte_size,
                 markdown_token_count=p.markdown_token_count,
                 finding_counts=counts,
+                findings_count=counts["total"],
                 findings_sample=sample,
             )
         )
@@ -166,21 +167,7 @@ async def get_page_detail(
     }
 
     findings = [
-        AuditFindingResponse(
-            id=f.id,
-            rule_id=f.rule_id,
-            crawl_id=str(f.crawl_id),
-            page_id=f.page_id,
-            url=f.url,
-            category=f.category,
-            severity=f.severity,
-            canvas_zone=f.canvas_zone,
-            explanation=f.explanation,
-            evidence=f.evidence or {},
-            remediation=f.remediation,
-            status=f.status,
-            detected_at=f.detected_at,
-        )
+        finding_response(f, {page.id: page.url})
         for f in (page.findings or [])
     ]
 

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, get_redis, resolve_crawl_uuid
 from app.api.event_log import append_crawl_event
+from app.api.finding_response import fetch_page_urls, finding_response
 from app.api.schemas import (
     AuditFindingResponse,
     FindingUpdateRequest,
@@ -79,29 +80,14 @@ async def list_findings(
 
     total_pages = math.ceil(total / per_page) if total > 0 else 1
 
+    page_urls = await fetch_page_urls(db, [f.page_id for f in findings])
+
     return PaginatedFindingsResponse(
         total=total,
         page=page,
         per_page=per_page,
         total_pages=total_pages,
-        findings=[
-            AuditFindingResponse(
-                id=f.id,
-                rule_id=f.rule_id,
-                crawl_id=str(f.crawl_id),
-                page_id=f.page_id,
-                url=f.url,
-                category=f.category,
-                severity=f.severity,
-                canvas_zone=f.canvas_zone,
-                explanation=f.explanation,
-                evidence=f.evidence or {},
-                remediation=f.remediation,
-                status=f.status,
-                detected_at=f.detected_at,
-            )
-            for f in findings
-        ],
+        findings=[finding_response(f, page_urls) for f in findings],
     )
 
 
@@ -126,21 +112,8 @@ async def get_finding(
             detail=f"Finding '{finding_id}' not found for crawl '{crawl_id}'.",
         )
 
-    return AuditFindingResponse(
-        id=f.id,
-        rule_id=f.rule_id,
-        crawl_id=str(f.crawl_id),
-        page_id=f.page_id,
-        url=f.url,
-        category=f.category,
-        severity=f.severity,
-        canvas_zone=f.canvas_zone,
-        explanation=f.explanation,
-        evidence=f.evidence or {},
-        remediation=f.remediation,
-        status=f.status,
-        detected_at=f.detected_at,
-    )
+    page_urls = await fetch_page_urls(db, [f.page_id])
+    return finding_response(f, page_urls)
 
 
 @router.patch("/{crawl_id}/findings/{finding_id}", response_model=AuditFindingResponse)
@@ -180,18 +153,5 @@ async def update_finding_status(
     )
     await db.commit()
 
-    return AuditFindingResponse(
-        id=f.id,
-        rule_id=f.rule_id,
-        crawl_id=str(f.crawl_id),
-        page_id=f.page_id,
-        url=f.url,
-        category=f.category,
-        severity=f.severity,
-        canvas_zone=f.canvas_zone,
-        explanation=f.explanation,
-        evidence=f.evidence or {},
-        remediation=f.remediation,
-        status=f.status,
-        detected_at=f.detected_at,
-    )
+    page_urls = await fetch_page_urls(db, [f.page_id])
+    return finding_response(f, page_urls)

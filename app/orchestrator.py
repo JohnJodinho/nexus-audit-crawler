@@ -434,7 +434,7 @@ async def _run_crawl_consolidation(crawl_id: str, redis: aioredis.Redis | None) 
             session,
             crawl.id,
             "crawl.status_changed",
-            {"crawl_id": crawl_id, "from": previous_status, "to": "consolidating"},
+            {"crawl_id": crawl_id, "from": previous_status, "to": "consolidating", "status": "consolidating"},
             redis=redis,
         )
         await session.commit()

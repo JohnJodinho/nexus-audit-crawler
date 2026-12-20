@@ -76,7 +76,7 @@ async def cancel_crawl(
         db,
         crawl_uuid,
         "crawl.status_changed",
-        {"crawl_id": crawl_id, "from": prev_status, "to": "cancelled"},
+        {"crawl_id": crawl_id, "from": prev_status, "to": "cancelled", "status": "cancelled"},
         redis=redis,
     )
     await db.commit()
@@ -129,7 +129,7 @@ async def pause_crawl(
         db,
         crawl_uuid,
         "crawl.status_changed",
-        {"crawl_id": crawl_id, "from": prev_status, "to": "paused"},
+        {"crawl_id": crawl_id, "from": prev_status, "to": "paused", "status": "paused"},
         redis=redis,
     )
     await db.commit()
@@ -182,7 +182,7 @@ async def resume_crawl(
         db,
         crawl_uuid,
         "crawl.status_changed",
-        {"crawl_id": crawl_id, "from": prev_status, "to": "running"},
+        {"crawl_id": crawl_id, "from": prev_status, "to": "running", "status": "running"},
         redis=redis,
     )
     await db.commit()

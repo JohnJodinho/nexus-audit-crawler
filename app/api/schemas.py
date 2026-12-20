@@ -159,6 +159,10 @@ class AuditFindingResponse(BaseModel):
     crawl_id: str
     page_id: int
     url: str
+    # Canonical page URL, resolved from the page row via page_id; falls back
+    # to `url` when the page row is missing. The console reads
+    # `page_url ?? url`, so this makes the canonical path real.
+    page_url: Optional[str] = None
     category: str
     severity: str
     canvas_zone: str
@@ -194,6 +198,9 @@ class PageSummaryItem(BaseModel):
     markdown_byte_size: int = 0
     markdown_token_count: int = 0
     finding_counts: Dict[str, int]
+    # Total finding count, identical to finding_counts["total"]. The console
+    # reads `findings_count ?? finding_counts.total`.
+    findings_count: int = 0
     findings_sample: List[Dict[str, Any]] = Field(default_factory=list)
 
 

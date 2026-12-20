@@ -439,7 +439,12 @@ async def test_get_findings_paginated(client: AsyncClient, mock_db_session: Asyn
     mock_list_res = MagicMock()
     mock_list_res.scalars.return_value.all.return_value = [f1]
 
-    mock_db_session.execute.side_effect = [mock_crawl_res, mock_count_res, mock_list_res]
+    # 4th call: page-url lookup for page_url (page row URL differs from the
+    # finding's own url, proving the join is used, not the fallback)
+    mock_page_urls_res = MagicMock()
+    mock_page_urls_res.all.return_value = [(1, "https://example.com/")]
+
+    mock_db_session.execute.side_effect = [mock_crawl_res, mock_count_res, mock_list_res, mock_page_urls_res]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/findings?category=seo")
     assert resp.status_code == 200
@@ -449,6 +454,7 @@ async def test_get_findings_paginated(client: AsyncClient, mock_db_session: Asyn
     assert len(data["findings"]) == 1
     assert data["findings"][0]["id"] == "1:seo.missing_h1"
     assert data["findings"][0]["canvas_zone"] == "head"
+    assert data["findings"][0]["page_url"] == "https://example.com/"
 
 
 @pytest.mark.asyncio
@@ -481,6 +487,9 @@ async def test_get_single_finding(client: AsyncClient, mock_db_session: AsyncMoc
     data = resp.json()
     assert data["id"] == "1:seo.missing_h1"
     assert data["explanation"] == "No H1 found"
+    # No page row in the mock lookup result, so page_url falls back to the
+    # finding's own url.
+    assert data["page_url"] == "https://example.com"
 
 
 @pytest.mark.asyncio
@@ -515,6 +524,8 @@ async def test_patch_finding_status(client: AsyncClient, mock_db_session: AsyncM
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "approved"
+    # Page row missing from the mock lookup, so page_url falls back to url.
+    assert data["page_url"] == "https://example.com"
     mock_db_session.commit.assert_called_once()
 
 
@@ -564,6 +575,7 @@ async def test_list_pages(client: AsyncClient, mock_db_session: AsyncMock):
     assert data["pages"][0]["id"] == 1
     assert data["pages"][0]["finding_counts"]["total"] == 1
     assert data["pages"][0]["finding_counts"]["critical"] == 1
+    assert data["pages"][0]["findings_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -610,6 +622,8 @@ async def test_get_page_detail(client: AsyncClient, mock_db_session: AsyncMock):
     assert data["page"]["id"] == 1
     assert data["page"]["contacts"][0]["value"] == "info@example.com"
     assert len(data["findings"]) == 1
+    # page_url comes from the page row (trailing slash), not the finding url.
+    assert data["findings"][0]["page_url"] == "https://example.com/"
 
 
 @pytest.mark.asyncio
@@ -710,6 +724,11 @@ async def test_get_summary(client: AsyncClient, mock_db_session: AsyncMock):
     res_top = MagicMock()
     res_top.scalars.return_value.all.return_value = [f1]
 
+    # 7. page-url lookup for top findings (page row URL differs from the
+    # finding's own url, proving the join is used, not the fallback)
+    res_page_urls = MagicMock()
+    res_page_urls.all.return_value = [(1, "https://example.com/")]
+
     mock_db_session.execute.side_effect = [
         res_crawl,
         res_ptotal,
@@ -717,6 +736,7 @@ async def test_get_summary(client: AsyncClient, mock_db_session: AsyncMock):
         res_cat,
         res_sev,
         res_top,
+        res_page_urls,
     ]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/summary")
@@ -729,6 +749,7 @@ async def test_get_summary(client: AsyncClient, mock_db_session: AsyncMock):
     assert data["finding_counts_by_category"]["security"] == 2
     assert data["finding_counts_by_severity"]["critical"] == 3
     assert len(data["top_findings"]) == 1
+    assert data["top_findings"][0]["page_url"] == "https://example.com/"
 
 
 # ---------------------------------------------------------------------------

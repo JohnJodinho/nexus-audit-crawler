@@ -219,6 +219,7 @@ async def consolidate_crawl(
                 "crawl_id": crawl_id,
                 "from": previous_status,
                 "to": "finished",
+                "status": "finished",
                 "pages_processed": pages_processed,
                 "pages_failed": pages_failed,
             },
