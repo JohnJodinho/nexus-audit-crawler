@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, get_redis, resolve_crawl_uuid
 from app.api.event_log import append_crawl_event
+from app.crawl_progress import live_pages_discovered
 from app.api.schemas import (
     CrawlControlResponse,
     CrawlCreateRequest,
@@ -261,6 +262,11 @@ async def create_crawl(
     await ensure_persist_consumer_groups(redis, crawl_id_str)
 
     # 4. Persist Crawl row in Postgres
+    # The seed URL is discovered at creation: pages_discovered starts at 1
+    # (it is the first entry in the Redis discovery ledger, added by
+    # publish_seed_url below). Previously this started at 0 and no code path
+    # ever raised it, so the status endpoint reported 0 discovered for the
+    # whole crawl (live bug, 20 Dec 2026).
     crawl = Crawl(
         id=crawl_uuid,
         target_url=canonical,
@@ -268,6 +274,7 @@ async def create_crawl(
         status="queued",
         started_at=datetime.datetime.now(datetime.UTC),
         worker_count=worker_count,
+        pages_discovered=1,
         config=cfg,
     )
     db.add(crawl)
@@ -374,7 +381,11 @@ async def get_crawl(
         started_at=crawl.started_at,
         finished_at=crawl.finished_at,
         worker_count=crawl.worker_count,
-        pages_discovered=crawl.pages_discovered,
+        # Same live source as GET .../status: durable count merged with the
+        # Redis discovery ledger, so this is never stuck at 0 mid-crawl.
+        pages_discovered=await live_pages_discovered(
+            redis, crawl_id, crawl.pages_discovered or 0
+        ),
         pages_processed=crawl.pages_processed,
         pages_failed=crawl.pages_failed,
         config=crawl.config or {},

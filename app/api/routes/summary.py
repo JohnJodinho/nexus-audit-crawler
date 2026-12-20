@@ -7,13 +7,19 @@ Endpoint for aggregated audit metrics and top findings summary.
 from __future__ import annotations
 
 from typing import Dict
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, resolve_crawl_uuid
+from app.api.deps import get_db, get_redis, resolve_crawl_uuid
 from app.api.finding_response import fetch_page_urls, finding_response
 from app.api.schemas import CrawlSummaryResponse
+from app.crawl_progress import (
+    elapsed_seconds,
+    is_discovery_complete,
+    live_pages_discovered,
+)
 from app.models.schema import AuditFinding, Crawl, Page
 
 router = APIRouter()
@@ -23,6 +29,7 @@ router = APIRouter()
 async def get_crawl_summary(
     crawl_id: str,
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """
     Retrieve structured rollup summary of an audit crawl:
@@ -99,6 +106,16 @@ async def get_crawl_summary(
 
     top_page_urls = await fetch_page_urls(db, [f.page_id for f in top_findings])
 
+    # Live progress, from the same corrected source as GET .../status: the
+    # durable discovered count merged with the Redis discovery ledger.
+    # Summary is also the MCP get_audit_summary backing, so a running crawl
+    # reports real progress here instead of a stale/zero discovered count.
+    workers_done = False
+    try:
+        workers_done = bool(await redis.get(f"crawl:{crawl_id}:control:workers_done"))
+    except Exception:
+        pass
+
     return CrawlSummaryResponse(
         crawl_id=crawl_id,
         target_url=crawl.target_url,
@@ -108,4 +125,12 @@ async def get_crawl_summary(
         finding_counts_by_category=by_category,
         finding_counts_by_severity=by_severity,
         top_findings=[finding_response(f, top_page_urls) for f in top_findings],
+        pages_discovered=await live_pages_discovered(
+            redis, crawl_id, crawl.pages_discovered or 0
+        ),
+        pages_processed=crawl.pages_processed or 0,
+        pages_failed=crawl.pages_failed or 0,
+        findings_count=sum(by_category.values()),
+        discovery_complete=is_discovery_complete(crawl.status, workers_done),
+        elapsed_seconds=elapsed_seconds(crawl.started_at, crawl.finished_at),
     )

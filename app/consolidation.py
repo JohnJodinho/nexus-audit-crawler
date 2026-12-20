@@ -19,6 +19,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.event_log import append_crawl_event
+from app.crawl_progress import live_pages_discovered
 from app.models.schema import (
     Crawl,
     DeadLetterTask,
@@ -76,6 +77,21 @@ async def consolidate_crawl(
         select(func.count(DroppedTelemetry.id)).where(DroppedTelemetry.crawl_id == crawl_uuid)
     )
     telemetry_dropped = dropped_res.scalar_one() or 0
+
+    # Final discovered total: the durable count merged with the Redis
+    # discovery ledger (max of the two), so a finished crawl keeps its real
+    # total even if Redis state is later flushed. Never less than the pages
+    # actually processed. The durable stored count is read from the crawl
+    # row fetched in §6 below (no extra query); the ledger read happens
+    # here because it needs no DB state.
+    pages_discovered = pages_processed
+    if redis is not None:
+        try:
+            pages_discovered = await live_pages_discovered(
+                redis, crawl_id, pages_discovered
+            )
+        except Exception:
+            pass
 
     # 2. Aggregated Contact Rollup
     contacts_res = await session.execute(
@@ -164,6 +180,7 @@ async def consolidate_crawl(
     now_utc = datetime.datetime.now(datetime.UTC)
     consolidation_report: Dict[str, Any] = {
         "consolidated_at_utc": now_utc.isoformat(),
+        "pages_discovered": pages_discovered,
         "pages_processed": pages_processed,
         "pages_failed": pages_failed,
         "telemetry_dropped": telemetry_dropped,
@@ -194,12 +211,23 @@ async def consolidate_crawl(
         existing_config = crawl_obj.config or {}
         existing_config["consolidation"] = consolidation_report
 
+        # Merge in the durable stored discovered count (from the row just
+        # fetched) so the final total never drops below what persistence
+        # recorded, even if the Redis ledger is gone.
+        try:
+            stored_discovered = int(getattr(crawl_obj, "pages_discovered", 0) or 0)
+        except (TypeError, ValueError):
+            stored_discovered = 0
+        pages_discovered = max(pages_discovered, stored_discovered)
+        consolidation_report["pages_discovered"] = pages_discovered
+
         await session.execute(
             update(Crawl)
             .where(Crawl.id == crawl_uuid)
             .values(
                 status="finished",
                 finished_at=now_utc,
+                pages_discovered=pages_discovered,
                 pages_processed=pages_processed,
                 pages_failed=pages_failed,
                 config=existing_config,
@@ -220,8 +248,11 @@ async def consolidate_crawl(
                 "from": previous_status,
                 "to": "finished",
                 "status": "finished",
+                "pages_discovered": pages_discovered,
                 "pages_processed": pages_processed,
                 "pages_failed": pages_failed,
+                # Discovery is over at consolidation: the total is final.
+                "discovery_complete": True,
             },
             redis=redis,
         )
@@ -232,8 +263,10 @@ async def consolidate_crawl(
             {
                 "crawl_id": crawl_id,
                 "status": "finished",
+                "pages_discovered": pages_discovered,
                 "pages_processed": pages_processed,
                 "pages_failed": pages_failed,
+                "discovery_complete": True,
             },
             redis=redis,
         )

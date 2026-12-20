@@ -61,7 +61,7 @@ All paths below are relative to the production base URL. Use the bearer token on
 | `POST` | `/api/crawls` | Create a crawl. Body: `{ "url": "https://example.com", "crawl_id": "optional-id", "config": { "max_pages": 15, "max_depth": 2, "worker_count": 2, "categories": null } }`. `url` is required; `config` defaults to the API's `CrawlConfig`. Returns `201` with crawl ID, status, message, and duplicate information. A duplicate of an already-active crawl returns `200` with `is_duplicate: true` and `existing_crawl_id`. |
 | `GET` | `/api/crawls/{crawl_id}` | Get crawl metadata, status, timestamps, counters, configuration, optional consolidated report, and optional error. |
 | `DELETE` | `/api/crawls/{crawl_id}` | Permanently delete the crawl and associated database records, Redis state, and storage assets. Require an explicit, crawl-specific confirmation in the UI. Appwrite blobs are purged only when no surviving crawl or export still references them (refcounted purge); blobs shared with a surviving crawl/export are retained. |
-| `GET` | `/api/crawls/{crawl_id}/status` | Get current status, counts, estimated `progress` from 0 to 1, and `next_recommended_action` (`wait`, `retrieve`, or `none`). |
+| `GET` | `/api/crawls/{crawl_id}/status` | Get current status, counts, estimated `progress` from 0 to 1, and `next_recommended_action` (`wait`, `retrieve`, or `none`). Also returns `pages_discovered` (URLs discovered **so far**, live mid-crawl), `discovery_complete` (false while discovery is still running — `pages_discovered` is then a running count, not a total; true once the total is final), and `elapsed_seconds` (seconds since `started_at`, to `finished_at` when terminal). |
 | `POST` | `/api/crawls/{crawl_id}/pause` | Pause a queued or running crawl. |
 | `POST` | `/api/crawls/{crawl_id}/resume` | Resume a paused crawl. |
 | `POST` | `/api/crawls/{crawl_id}/cancel` | Cancel a non-terminal crawl. Calling on an already terminal crawl returns its existing terminal state. |
@@ -97,7 +97,7 @@ All paths below are relative to the production base URL. Use the bearer token on
 - `include_patterns` / `exclude_patterns` / `exclude_resource_types` in `CrawlConfig` are validated by the API (invalid patterns return `422` with field, pattern, index, and message) and evaluated by the spider when matching links. The schema docstrings that describe them as "unavailable until crawl matching is implemented" are stale; the Version 1 glob grammar is implemented in `app/api/url_patterns.py`.
 - Most errors use FastAPI's `{ "detail": ... }` response shape, formatted as RFC 7807 `ErrorResponse` (`status`, `title`, `detail`, plus `code` in `errors`) for HTTP and validation errors. Validation errors may have a structured `detail` array. Display a safe server-provided message when available, and provide a generic fallback for network errors.
 - Handle `400` invalid state/cursor requests, `401` authentication failures, `404` missing crawl/page/finding, `422` validation failures, and `503` service/dependency unavailability. Do not treat a failed action as successful.
-- The status `progress` is an estimate, not a guarantee of work completion. Use the API's status and recommended action alongside it.
+- The status `progress` is an estimate, not a guarantee of work completion. Use the API's status and recommended action alongside it. `progress` is based on `max_pages` (capped at 0.95 while running), not on `pages_discovered`: `processed / discovered` is not a stable fraction while discovery is still running, because the denominator grows as new URLs are found. Render progress as "`pages_processed` processed of `pages_discovered` discovered" while `discovery_complete` is false, and only treat `pages_discovered` as a total once `discovery_complete` is true.
 
 ## Live updates with authenticated SSE
 
@@ -119,7 +119,7 @@ Event names currently emitted include:
 - `crawl.completed`
 - `crawl.deleted`
 - `crawl.tasks_retried`
-- `crawl.progress` (emitted on every page persisted; carries `pages_discovered` / `pages_processed` / `pages_failed`, `progress`, `latest_url`)
+- `crawl.progress` (emitted on every page persisted; carries `pages_discovered` / `pages_processed` / `pages_failed`, `progress`, `latest_url`, and `discovery_complete: false` — discovery is still running when progress frames are emitted)
 - `page.available`
 - `finding.available` (emitted per new finding)
 - `finding.status_changed`

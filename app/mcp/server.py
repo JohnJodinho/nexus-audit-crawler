@@ -63,11 +63,16 @@ async def get_audit_status(crawl_id: str) -> Dict[str, Any]:
     Parameters:
     - crawl_id: The crawl ID returned by start_audit
 
-    Returns:
+    Returns (live progress, same corrected source as the REST status endpoint):
     - status: 'queued' | 'running' | 'draining' | 'consolidating' | 'finished' | 'failed'
     - progress: Float between 0.0 and 1.0
+    - pages_discovered: Number of URLs discovered so far (live mid-crawl)
     - pages_processed: Number of pages crawled and audited so far
-    - findings_count: Number of issues detected
+    - pages_failed: Number of pages that failed processing so far
+    - findings_count: Number of issues detected so far
+    - discovery_complete: False while discovery is still running (pages_discovered
+      is a running count, not a total); True once the total is final
+    - elapsed_seconds: Seconds from crawl start to finish (terminal) or now (live)
     - next_recommended_action: 'wait' (keep polling) | 'retrieve' (audit complete, ready to inspect) | 'none'
     """
     return await api_get_audit_status(crawl_id=crawl_id)
@@ -82,6 +87,11 @@ async def get_audit_summary(crawl_id: str) -> Dict[str, Any]:
 
     Parameters:
     - crawl_id: The crawl ID to inspect
+
+    Also returns live progress (same corrected source as get_audit_status):
+    pages_discovered / pages_processed / pages_failed / findings_count so far,
+    discovery_complete (False while discovery is still running), and
+    elapsed_seconds.
     """
     return await api_get_audit_summary(crawl_id=crawl_id)
 
