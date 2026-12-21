@@ -318,6 +318,25 @@ async def create_crawl(
         log.info("[CRAWL_API] Spawning in-process background workers for %s...", crawl_id_str)
         asyncio.create_task(run_workers_for_crawl(crawl_id=crawl_id_str, worker_count=worker_count))
 
+    # Phase 3 Part B (W-6): one row per create with the dispatch outcome
+    # and the backend Redis host (redacted) at seed time — the one-query
+    # R-0 detector (FM-01): a crawl whose dispatch succeeded but which
+    # never processes pages, with a worker/backend Redis host mismatch.
+    from app.observability import emit_event
+    from app.redis_client import redacted_redis_url
+
+    emit_event(
+        "INFO", "dispatch", "crawl_dispatch",
+        f"Crawl {crawl_id_str} dispatch: {'github' if dispatched else 'in_process'}.",
+        details={
+            "crawl_id": crawl_id_str,
+            "dispatch": "github" if dispatched else "in_process",
+            "worker_count": worker_count,
+            "redis_host": redacted_redis_url(),
+        },
+        crawl_id=crawl_uuid,
+    )
+
     msg = (
         f"Crawl {crawl_id_str} enqueued and auto-dispatched to GitHub Actions for {canonical}"
         if dispatched

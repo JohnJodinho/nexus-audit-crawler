@@ -422,6 +422,22 @@ async def persist_stream_batch(
                         msg_exc,
                         exc_info=True,
                     )
+                    # Phase 3 Part B (W-4): one durable row per failed
+                    # batch, with the stream and message id — the
+                    # Appwrite failure itself is recorded by the storage
+                    # client; this row ties it to the persistence batch.
+                    from app.observability import emit_event
+
+                    emit_event(
+                        "ERROR", "persistence", "persistence_batch_failed",
+                        "Persistence batch failed.",
+                        details={
+                            "crawl_id": crawl_id,
+                            "stream": stream_name,
+                            "message_id": message_id,
+                            "error_class": type(msg_exc).__name__,
+                        },
+                    )
                     raise
 
     for message_id in acknowledgements:
@@ -452,7 +468,7 @@ async def auto_consolidate_if_drained(
 
         crawl_uuid = uuid.UUID(crawl_id) if len(crawl_id) == 36 else uuid.uuid5(uuid.NAMESPACE_DNS, crawl_id)
         async with session_factory() as session:
-            await consolidate_crawl(session, crawl_uuid, crawl_id, redis=redis)
+            await consolidate_crawl(session, crawl_uuid, crawl_id, redis=redis, trigger="persistence")
         log.info(
             "[PERSIST] Crawl %s tasks and results drained. Auto-consolidated successfully.",
             crawl_id,

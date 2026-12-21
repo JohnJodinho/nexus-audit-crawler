@@ -244,7 +244,7 @@ async def trigger_consolidation(
             )
 
     # Run consolidation engine
-    report = await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis)
+    report = await consolidate_crawl(db, crawl_uuid, crawl_id, redis=redis, trigger="api")
 
     # Release seed lock
     seed_fp = get_fingerprint(canonicalize_url(crawl.target_url))

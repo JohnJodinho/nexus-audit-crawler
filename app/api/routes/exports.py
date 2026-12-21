@@ -123,6 +123,21 @@ async def _run_export(job_id: str, crawl_id: str) -> None:
             archive_bytes, manifest = await _build_archive(selection, request, job_id)
             await _finish_export(job, archive_bytes, manifest)
             await session.commit()
+            # Phase 3 Part B (W-4, FM-A5): one row per export completion
+            # with the unavailable count, so partial exports are countable
+            # without opening the archive's manifest.
+            from app.observability import emit_event
+
+            emit_event(
+                "INFO", "export", "export_completed",
+                f"Export {job_id} finished ({job.status}).",
+                details={
+                    "crawl_id": crawl_id,
+                    "export_id": job_id,
+                    "status": job.status,
+                    "unavailable_count": int(manifest.get("unavailable_content") or 0),
+                },
+            )
         except asyncio.CancelledError:
             job.status = "cancelled"
             await session.commit()

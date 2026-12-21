@@ -81,6 +81,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 retry_after = self.window_seconds
             if retry_after is None or retry_after < 0:
                 retry_after = self.window_seconds
+            # Phase 3 Part B (W-5, FM-11): one row per 429 burst (first
+            # per IP-hash per minute), not per request.
+            from app.observability import burst_allowed, emit_event
+
+            if burst_allowed(f"rate_limited:{address_digest}"):
+                emit_event(
+                    "WARNING", "rate_limit", "rate_limited",
+                    "Global API rate limit hit.",
+                    details={
+                        "path": request.url.path,
+                        "retry_after_seconds": int(retry_after),
+                    },
+                )
             return JSONResponse(
                 status_code=429,
                 content={"detail": "Too many requests. Try again shortly."},

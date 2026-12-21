@@ -35,6 +35,13 @@ async def dispatch_github_crawler(
 
     if not token:
         log.info("[GH_DISPATCH] GITHUB_TOKEN not configured; skipping automatic cloud runner dispatch.")
+        from app.observability import emit_event
+
+        emit_event(
+            "WARNING", "dispatch", "crawl_dispatch",
+            "GitHub dispatch skipped: no token configured.",
+            details={"crawl_id": crawl_id, "dispatch": "failed", "reason": "token_unconfigured"},
+        )
         return False
 
     url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches"
@@ -70,7 +77,31 @@ async def dispatch_github_crawler(
                     resp.status_code,
                     resp.text,
                 )
+                from app.observability import emit_event
+
+                emit_event(
+                    "ERROR", "dispatch", "crawl_dispatch",
+                    "GitHub dispatch failed.",
+                    details={
+                        "crawl_id": crawl_id,
+                        "dispatch": "failed",
+                        "http_status": resp.status_code,
+                        "worker_count": min(worker_count, 4),
+                    },
+                )
                 return False
     except Exception as exc:
         log.error("[GH_DISPATCH] Error dispatching to GitHub Actions: %s", exc, exc_info=True)
+        from app.observability import emit_event
+
+        emit_event(
+            "ERROR", "dispatch", "crawl_dispatch",
+            "GitHub dispatch errored.",
+            details={
+                "crawl_id": crawl_id,
+                "dispatch": "failed",
+                "error_class": type(exc).__name__,
+                "worker_count": min(worker_count, 4),
+            },
+        )
         return False

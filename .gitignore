@@ -33,6 +33,7 @@ share/python-wheels/
 # Virtual Environments
 venv/
 .venv/
+.venv-n4/
 env/
 ENV/
 env.bak/

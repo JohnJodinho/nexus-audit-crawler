@@ -79,6 +79,36 @@ class AppwriteStorageClient:
         )
         return False
 
+    async def _upload_via_executor(
+        self, operation: str, file_id: str, filename: str, data_bytes: bytes, mime_type: str
+    ) -> str:
+        """Run ``_sync_upload`` off the event loop; record failures (W-4).
+
+        The failure row carries the operation, the first 8 chars of the
+        file id and the exception class only — never the key, never the
+        file content. The exception still propagates so callers keep the
+        fail-closed behaviour (P0-1: a failed upload must never be
+        persisted as a success).
+        """
+        loop = asyncio.get_event_loop()
+        try:
+            return await loop.run_in_executor(
+                None, self._sync_upload, file_id, filename, data_bytes, mime_type
+            )
+        except Exception as exc:
+            from app.observability import emit_event
+
+            emit_event(
+                "ERROR", "appwrite", "appwrite_upload_failed",
+                f"Appwrite {operation} failed.",
+                details={
+                    "operation": operation,
+                    "file_id_prefix": file_id[:8],
+                    "error_class": type(exc).__name__,
+                },
+            )
+            raise
+
     async def ping(self) -> None:
         """Cheap liveness check: the bucket must exist and be readable.
 
@@ -88,7 +118,17 @@ class AppwriteStorageClient:
         if not self.is_configured:
             raise RuntimeError("Appwrite storage is not configured.")
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._sync_ping)
+        try:
+            await loop.run_in_executor(None, self._sync_ping)
+        except Exception as exc:
+            from app.observability import emit_event
+
+            emit_event(
+                "ERROR", "appwrite", "appwrite_ping_failed",
+                "Appwrite bucket ping failed.",
+                details={"operation": "ping", "error_class": type(exc).__name__},
+            )
+            raise
 
     def _sync_ping(self) -> None:
         storage = self._get_storage()
@@ -99,7 +139,21 @@ class AppwriteStorageClient:
         if not self.is_configured:
             raise RuntimeError("Appwrite storage is not configured.")
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._sync_delete, file_id)
+        try:
+            await loop.run_in_executor(None, self._sync_delete, file_id)
+        except Exception as exc:
+            from app.observability import emit_event
+
+            emit_event(
+                "ERROR", "appwrite", "appwrite_delete_failed",
+                "Appwrite blob delete failed.",
+                details={
+                    "operation": "delete",
+                    "file_id_prefix": file_id[:8],
+                    "error_class": type(exc).__name__,
+                },
+            )
+            raise
 
     def _sync_delete(self, file_id: str) -> None:
         storage = self._get_storage()
@@ -171,14 +225,8 @@ class AppwriteStorageClient:
         filename = f"{fingerprint[:16]}.md"
         data_bytes = markdown_text.encode("utf-8")
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._sync_upload,
-            file_id,
-            filename,
-            data_bytes,
-            "text/markdown",
+        return await self._upload_via_executor(
+            "upload_markdown", file_id, filename, data_bytes, "text/markdown"
         )
 
     async def upload_html(
@@ -194,14 +242,8 @@ class AppwriteStorageClient:
             return ""
         file_id = f"html_{fingerprint[:31]}"
         filename = f"{fingerprint[:16]}.html"
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._sync_upload,
-            file_id,
-            filename,
-            html_text.encode("utf-8"),
-            "text/html",
+        return await self._upload_via_executor(
+            "upload_html", file_id, filename, html_text.encode("utf-8"), "text/html"
         )
 
     async def upload_screenshot(
@@ -219,14 +261,8 @@ class AppwriteStorageClient:
         file_id = f"shot_{fingerprint[:30]}"
         filename = f"{fingerprint[:16]}.png"
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._sync_upload,
-            file_id,
-            filename,
-            image_bytes,
-            "image/png",
+        return await self._upload_via_executor(
+            "upload_screenshot", file_id, filename, image_bytes, "image/png"
         )
 
     async def upload_json_payload(
@@ -250,14 +286,8 @@ class AppwriteStorageClient:
         filename = f"{fingerprint[:16]}_{suffix}.json"
         json_bytes = json.dumps(data, default=str).encode("utf-8")
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._sync_upload,
-            file_id,
-            filename,
-            json_bytes,
-            "application/json",
+        return await self._upload_via_executor(
+            "upload_json_payload", file_id, filename, json_bytes, "application/json"
         )
 
     async def upload_bytes(
@@ -273,14 +303,8 @@ class AppwriteStorageClient:
         if not self._require_configured("upload bytes"):
             return ""
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None,
-            self._sync_upload,
-            file_id,
-            filename,
-            data_bytes,
-            mime_type,
+        return await self._upload_via_executor(
+            "upload_bytes", file_id, filename, data_bytes, mime_type
         )
 
     async def download_bytes(self, file_id: str) -> bytes:
@@ -288,7 +312,21 @@ class AppwriteStorageClient:
         if not self.bucket_id or not self.api_key or not self.project_id:
             raise RuntimeError("Appwrite storage is not configured.")
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._sync_download, file_id)
+        try:
+            return await loop.run_in_executor(None, self._sync_download, file_id)
+        except Exception as exc:
+            from app.observability import emit_event
+
+            emit_event(
+                "ERROR", "appwrite", "appwrite_download_failed",
+                "Appwrite download failed.",
+                details={
+                    "operation": "download",
+                    "file_id_prefix": file_id[:8],
+                    "error_class": type(exc).__name__,
+                },
+            )
+            raise
 
     def _sync_download(self, file_id: str) -> bytes:
         storage = self._get_storage()

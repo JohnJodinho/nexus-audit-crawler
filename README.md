@@ -264,6 +264,55 @@ pytest tests/ -v
 
 ---
 
+## Observability (Phase 3 Part B)
+
+Operational events that are not crawl-scoped and not API mutations are
+recorded durably in `public.system_logs` (migration 3, model `SystemLog`
+in `app/models/schema.py`, writer `app/observability.py`), with a 90-day
+retention in the daily cleanup loop (`app/api/maintenance.py`). Structured
+JSON lines are also emitted to stdout (Render logs) via `JsonFormatter`.
+
+Rules: the writer is fire-and-forget and fails open (a dead database must
+never take down the API); no secret value is ever written — Redis URLs are
+reduced to scheme/host/port, bearer tokens are replaced, and `details`
+keys matching `token|secret|password|api_key|apikey|key|auth` are dropped.
+Health is recorded on state change / failure plus a 60 s heartbeat, never
+per probe; rate-limit 429s are recorded once per burst. A boot failure
+kills the process before it can write, so a boot-loop shows as the
+*absence* of new health heartbeats after the last healthy probe.
+
+Metrics are queries over `system_logs` (plus the existing tables), not a
+second table:
+
+```sql
+-- errors per hour
+SELECT date_trunc('hour', created_at), component, event_type, count(*)
+FROM system_logs WHERE level IN ('ERROR','CRITICAL')
+GROUP BY 1,2,3 ORDER BY 1 DESC;
+-- SSE disconnects per day + median duration
+SELECT date_trunc('day', created_at), count(*),
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY (details->>'duration_seconds')::float)
+FROM system_logs WHERE event_type='sse_disconnect' GROUP BY 1;
+-- Appwrite failures by operation
+SELECT details->>'operation', count(*) FROM system_logs
+WHERE component='appwrite' AND level='ERROR' GROUP BY 1;
+-- health history
+SELECT created_at, details FROM system_logs
+WHERE event_type='health_check' ORDER BY created_at DESC LIMIT 100;
+-- dispatch outcomes
+SELECT details->>'dispatch', count(*) FROM system_logs
+WHERE event_type='crawl_dispatch' GROUP BY 1;
+-- login latency p95
+SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY (details->>'duration_ms')::float)
+FROM system_logs WHERE event_type='login_completed';
+```
+
+The console reports its own SSE disconnects via
+`POST /api/telemetry/client-events` (authenticated, allowlisted
+`event_type`, 202; see `src/lib/observability.ts` in nexus-audit-console).
+
+---
+
 ## Containerization & Deployment
 
 ### Run with Docker locally

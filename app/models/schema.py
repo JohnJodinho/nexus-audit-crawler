@@ -100,6 +100,39 @@ class Page(Base):
     )
 
 
+class SystemLog(Base):
+    """One durable operational log row (Phase 3 Part B observability).
+
+    For events that are not crawl-scoped and not API mutations: health
+    history, SSE disconnects, worker/Appwrite failures, dispatch outcomes,
+    login timings, consolidation runs, janitor reclaims. Retention is
+    90 days (``app/api/maintenance.py``). ``details`` is redacted by
+    construction in ``app/observability.py`` — no secret value may ever
+    be stored here.
+    """
+
+    __tablename__ = "system_logs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    component: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    crawl_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), nullable=True, index=True
+    )
+    request_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+    __table_args__ = (
+        Index("ix_system_logs_component_event", "component", "event_type", "created_at"),
+        Index("ix_system_logs_level", "level", "created_at"),
+    )
+
+
 class PageContact(Base):
     """
     Extracted contact entity (email, phone) linked to a page.
