@@ -160,7 +160,7 @@ nexus-audit-crawler/
 │   ├── redis_client.py            # Redis key namespaces & Lua rate limiters
 │   └── spider.py                  # Scrapling multi-session spider
 ├── scripts/                       # Database initialization and management scripts
-├── tests/                         # Comprehensive pytest test suite (232 test functions)
+├── tests/                         # Comprehensive pytest test suite (306 test functions)
 ├── .dockerignore
 ├── .env.example
 ├── .gitignore
