@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.event_log import append_crawl_event
 from app.crawl_progress import live_pages_discovered
+from app.inventory import inventory_counts
 from app.models.schema import (
     Crawl,
     DeadLetterTask,
@@ -78,6 +79,12 @@ async def consolidate_crawl(
         select(func.count(DroppedTelemetry.id)).where(DroppedTelemetry.crawl_id == crawl_uuid)
     )
     telemetry_dropped = dropped_res.scalar_one() or 0
+
+    # Inventory accounting (N5): excluded URLs by reason, and URLs still
+    # queued. Consolidation runs only once the drain gate holds, so the
+    # inventory is final here. The stored report accounts for every
+    # discovered URL instead of leaving excluded ones inside queued.
+    counts = await inventory_counts(session, crawl_uuid=crawl_uuid)
 
     # Final discovered total: the durable count merged with the Redis
     # discovery ledger (max of the two), so a finished crawl keeps its real
@@ -184,6 +191,9 @@ async def consolidate_crawl(
         "pages_discovered": pages_discovered,
         "pages_processed": pages_processed,
         "pages_failed": pages_failed,
+        "pages_excluded": counts["excluded"],
+        "excluded_by_reason": counts["excluded_by_reason"],
+        "pages_queued": counts["queued"],
         "telemetry_dropped": telemetry_dropped,
         "contacts": {
             "total_unique_emails": len(unique_emails),

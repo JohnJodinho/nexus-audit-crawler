@@ -396,7 +396,15 @@ async def test_get_crawl_status(client: AsyncClient, mock_db_session: AsyncMock)
     mock_count_res = MagicMock()
     mock_count_res.scalar_one.return_value = 8
 
-    mock_db_session.execute.side_effect = [mock_crawl_res, mock_count_res]
+    # N5: inventory_counts() aggregate runs after the findings count.
+    mock_inventory_res = MagicMock()
+    mock_inventory_res.all.return_value = [("processed", None, 15)]
+
+    mock_db_session.execute.side_effect = [
+        mock_crawl_res,
+        mock_count_res,
+        mock_inventory_res,
+    ]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/status")
     assert resp.status_code == 200
@@ -729,6 +737,10 @@ async def test_get_summary(client: AsyncClient, mock_db_session: AsyncMock):
     res_page_urls = MagicMock()
     res_page_urls.all.return_value = [(1, "https://example.com/")]
 
+    # N5: inventory_counts() aggregate runs last on the summary route.
+    res_inventory = MagicMock()
+    res_inventory.all.return_value = [("processed", None, 5)]
+
     mock_db_session.execute.side_effect = [
         res_crawl,
         res_ptotal,
@@ -737,6 +749,7 @@ async def test_get_summary(client: AsyncClient, mock_db_session: AsyncMock):
         res_sev,
         res_top,
         res_page_urls,
+        res_inventory,
     ]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/summary")

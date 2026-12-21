@@ -45,7 +45,7 @@ def inventory_values(
         "content_type": content_type,
         "processed_at": (
             datetime.datetime.now(datetime.UTC)
-            if processing_status in {"processed", "failed", "unavailable"}
+            if processing_status in {"processed", "failed", "excluded", "unavailable"}
             else None
         ),
     }
@@ -125,3 +125,50 @@ def candidate_inventory_query(
     if path_prefix:
         statement = statement.where(UrlInventory.normalized_path.startswith(path_prefix))
     return statement
+
+
+async def inventory_counts(session, *, crawl_uuid) -> dict[str, Any]:
+    """
+    Aggregate one crawl's inventory rows by processing status.
+
+    Single source for the processed / failed / excluded (by reason) /
+    still-queued accounting shown by ``GET .../status``,
+    ``GET .../summary`` and the consolidation report. The counts come from
+    ``url_inventory``, so an excluded URL is never hidden inside the queued
+    bucket (N5: 45 depth-dropped URLs sat in ``queued`` on a finished
+    crawl because no code path ever moved them to a terminal state).
+
+    ``queued`` counts ``queued`` + ``processing``. Every row still waiting
+    for work. ``excluded_by_reason`` maps each ``exclusion_reason`` to its
+    row count (``MAX_DEPTH_REACHED``, ``MAX_PAGES_REACHED``, ...).
+    """
+    statement = (
+        select(
+            UrlInventory.processing_status,
+            UrlInventory.exclusion_reason,
+            func.count(),
+        )
+        .where(UrlInventory.crawl_id == crawl_uuid)
+        .group_by(UrlInventory.processing_status, UrlInventory.exclusion_reason)
+    )
+    result = await session.execute(statement)
+    counts: dict[str, Any] = {
+        "processed": 0,
+        "failed": 0,
+        "excluded": 0,
+        "queued": 0,
+        "excluded_by_reason": {},
+    }
+    for status_value, reason, n in result.all():
+        if status_value == "processed":
+            counts["processed"] += n
+        elif status_value == "failed":
+            counts["failed"] += n
+        elif status_value == "excluded":
+            counts["excluded"] += n
+            if reason:
+                by_reason = counts["excluded_by_reason"]
+                by_reason[reason] = by_reason.get(reason, 0) + n
+        elif status_value in {"queued", "processing"}:
+            counts["queued"] += n
+    return counts

@@ -18,6 +18,7 @@ from app.crawl_progress import (
     is_discovery_complete,
     live_pages_discovered,
 )
+from app.inventory import inventory_counts
 from app.models.schema import AuditFinding, Crawl
 
 router = APIRouter()
@@ -81,6 +82,11 @@ async def get_crawl_status(
     f_res = await db.execute(f_stmt)
     findings_count = f_res.scalar_one() or 0
 
+    # Inventory accounting (N5): processed / failed / excluded (by reason) /
+    # still queued, from url_inventory. One indexed aggregate, so an
+    # excluded URL is never hidden inside the queued bucket.
+    counts = await inventory_counts(db, crawl_uuid=crawl_uuid)
+
     # Calculate progress and next action
     config = crawl.config or {}
     max_pages = config.get("max_pages", 15) or 15
@@ -132,4 +138,7 @@ async def get_crawl_status(
         next_recommended_action=next_action,
         discovery_complete=is_discovery_complete(current_status, workers_done),
         elapsed_seconds=elapsed_seconds(crawl.started_at, crawl.finished_at),
+        pages_excluded=counts["excluded"],
+        excluded_by_reason=counts["excluded_by_reason"],
+        pages_queued=counts["queued"],
     )

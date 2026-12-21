@@ -96,6 +96,16 @@ def _result(**scalars):
     return res
 
 
+def _inventory_result(rows=()):
+    """Mock result for the inventory_counts() aggregate (N5).
+
+    ``GET .../status`` runs it after the findings count; ``consolidate_crawl``
+    runs it after the dropped-telemetry count. Tests that mock
+    session.execute with a fixed sequence must include it in position.
+    """
+    return _result(all=list(rows))
+
+
 def _running_crawl(**overrides):
     now = datetime.datetime.now(datetime.UTC)
     kwargs = {
@@ -332,6 +342,7 @@ async def test_status_does_not_consolidate_while_results_unread(fake_redis):
         [
             _result(scalar_one_or_none=_running_crawl()),
             _result(scalar_one=4),  # findings count: only the homepage's so far
+            _inventory_result([("processed", None, 1)]),
         ]
     )
 
@@ -364,6 +375,7 @@ async def test_status_consolidates_once_fully_drained(fake_redis):
             _result(scalar_one_or_none=_running_crawl(pages_processed=6)),
             _result(scalar_one_or_none=finished),  # re-fetch after consolidation
             _result(scalar_one=35),
+            _inventory_result([("processed", None, 6)]),
         ]
     )
 
@@ -586,6 +598,7 @@ async def test_consolidate_crawl_never_lowers_pages_processed():
             _result(scalar_one=1),  # §1 Page-row count: 1 row
             _result(scalar_one=0),  # failed
             _result(scalar_one=0),  # dropped telemetry
+            _inventory_result([("processed", None, 1)]),  # inventory (N5)
             _result(all=[]),  # contacts rollup
             _result(all=[]),  # pages data
             _result(all=[]),  # anchor links
@@ -642,6 +655,7 @@ async def test_n4_regression_end_to_end(fake_redis):
             [
                 _result(scalar_one_or_none=_running_crawl()),
                 _result(scalar_one=4),
+                _inventory_result([("processed", None, 1)]),
             ]
         )
         data = await get_crawl_status(crawl_id, db=session, redis=fake_redis)
@@ -666,6 +680,7 @@ async def test_n4_regression_end_to_end(fake_redis):
                 _result(scalar_one_or_none=_running_crawl(pages_processed=6)),
                 _result(scalar_one_or_none=finished),
                 _result(scalar_one=35),
+                _inventory_result([("processed", None, 6)]),
             ]
         )
         data = await get_crawl_status(crawl_id, db=session, redis=fake_redis)
@@ -679,6 +694,7 @@ async def test_n4_regression_end_to_end(fake_redis):
             [
                 _result(scalar_one_or_none=finished),
                 _result(scalar_one=35),
+                _inventory_result([("processed", None, 6)]),
             ]
         )
         data = await get_crawl_status(crawl_id, db=session, redis=fake_redis)
