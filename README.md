@@ -8,6 +8,12 @@
 
 > **High-throughput, deterministic web crawler and audit analysis engine with dual-tier storage (Supabase PostgreSQL + Appwrite Storage) and FastAPI Query API.**
 
+## Documentation
+
+- [`docs/nexus-architecture.md`](docs/nexus-architecture.md) — architecture, API contracts, worker lifecycle, schema, deployment, operations (start here).
+- [`docs/scaling.md`](docs/scaling.md) — measured throughput, limits, how to calculate maximum workers, scaling beyond GitHub Actions.
+- Console guide: [`docs/console.md`](https://github.com/JohnJodinho/nexus-audit-console/blob/main/docs/console.md) in `JohnJodinho/nexus-audit-console`.
+
 ---
 
 ## Architecture Overview
