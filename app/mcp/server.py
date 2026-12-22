@@ -69,6 +69,9 @@ async def get_audit_status(crawl_id: str) -> Dict[str, Any]:
     - pages_discovered: Number of URLs discovered so far (live mid-crawl)
     - pages_processed: Number of pages crawled and audited so far
     - pages_failed: Number of pages that failed processing so far
+    - pages_excluded: Number of URLs found but not processed (excluded)
+    - excluded_by_reason: Per-reason counts for excluded URLs (e.g. MAX_DEPTH_REACHED)
+    - pages_queued: Number of URLs still waiting to be processed
     - findings_count: Number of issues detected so far
     - discovery_complete: False while discovery is still running (pages_discovered
       is a running count, not a total); True once the total is final
@@ -90,6 +93,7 @@ async def get_audit_summary(crawl_id: str) -> Dict[str, Any]:
 
     Also returns live progress (same corrected source as get_audit_status):
     pages_discovered / pages_processed / pages_failed / findings_count so far,
+    pages_excluded / excluded_by_reason / pages_queued inventory accounting,
     discovery_complete (False while discovery is still running), and
     elapsed_seconds.
     """

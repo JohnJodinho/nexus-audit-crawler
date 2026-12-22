@@ -141,6 +141,13 @@ class CrawlStatusResponse(BaseModel):
     discovery_complete: bool = False
     # Seconds from started_at to finished_at (terminal) or now (live).
     elapsed_seconds: float = 0.0
+    # Inventory accounting (N5): URLs the crawl found but did not process,
+    # broken out by exclusion reason, and URLs still waiting. Queued here
+    # always means still waiting. Excluded URLs live in their own bucket,
+    # never hidden inside queued.
+    pages_excluded: int = 0
+    excluded_by_reason: Dict[str, int] = Field(default_factory=dict)
+    pages_queued: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +251,11 @@ class CrawlSummaryResponse(BaseModel):
     discovery_complete: bool = False
     # Seconds from started_at to finished_at (terminal) or now (live).
     elapsed_seconds: float = 0.0
+    # Inventory accounting (N5): same source as GET .../status. Excluded
+    # URLs by reason, and URLs still waiting.
+    pages_excluded: int = 0
+    excluded_by_reason: Dict[str, int] = Field(default_factory=dict)
+    pages_queued: int = 0
 
 
 # ---------------------------------------------------------------------------

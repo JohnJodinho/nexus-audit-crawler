@@ -19,8 +19,12 @@ a blocked request to it.
 Link routing
 ------------
 ``DENY_PATTERN`` suppresses functional, chronological, and e-commerce noise.
-All same-domain links not matched by the pattern are queued (Gate 4).
-Depth and global budget are enforced by the worker loop before the spider runs.
+All same-domain links not matched by the pattern are queued (Gate 5), unless
+they sit deeper than ``MAX_DEPTH``: those are excluded at discovery (Gate 4.5)
+instead of being enqueued and then silently dropped by the worker loop.
+Depth used to be enforced only by the worker loop before the spider ran; the
+worker keeps its Gate 2 as a backstop for tasks that arrive over-depth from
+any other producer. The global budget is still enforced by the worker loop.
 """
 
 from __future__ import annotations
@@ -393,6 +397,8 @@ class AuditSpider(Spider):
         2.5. Domain fence (must match ``task_domain`` exactly or as subdomain).
         3. Deny list (``DENY_PATTERN``).
         4. Atomic discovery ledger (``SADD crawl:{id}:set:queued_fingerprints``).
+        4.5. Depth limit (child depth ``task_depth + 1 > MAX_DEPTH``: excluded
+            with a telemetry event, never enqueued (N5).
         5. Accept -- ``XADD crawl:{id}:stream:audit_tasks``.
         """
         rendered_html = await self._explore_rendered_page(response)
@@ -608,6 +614,49 @@ class AuditSpider(Spider):
             if not is_new_discovery:
                 self.logger.debug(
                     "[GATE-4/DEDUP] Already queued, skipping XADD: %s", abs_url
+                )
+                continue
+
+            # Gate 4.5: depth limit. Exclude links deeper than MAX_DEPTH
+            # here, at discovery, instead of enqueueing them for the
+            # worker to drop silently (live bug N5, 20 Dec 2026: 45
+            # /apply?course= links at depth 3 were enqueued, written to
+            # the inventory as queued, and dropped by the worker's Gate 2
+            # with no telemetry and no inventory update, so they stayed
+            # queued forever on finished crawl ce7f34b3-…).
+            #
+            # The gate sits AFTER the Gate 4 ledger SADD on purpose: a URL
+            # already queued at an in-limit depth must never be marked
+            # excluded by a later over-depth sighting of the same URL, and
+            # the ledger keeps discovered counts (live + consolidated)
+            # counting every link found, so processed + failed + excluded
+            # + queued still sums to discovered. The persistence worker
+            # records the exclusion in url_inventory (processing_status
+            # excluded, exclusion_reason MAX_DEPTH_REACHED) and in
+            # dropped_telemetry from this message.
+            if self._task_depth + 1 > settings.MAX_DEPTH:
+                await self._redis.xadd(
+                    _telemetry_stream,
+                    {
+                        "schema_version": "1",
+                        "crawl_id": self._crawl_id,
+                        "timestamp_utc": _now(),
+                        "source_url": response.url,
+                        "target_url": abs_url,
+                        "drop_reason": DropReason.MAX_DEPTH_REACHED,
+                        "normalized_origin": (
+                            self._target_origin
+                            or f"{parsed_url.scheme.lower()}://{parsed_url.netloc.lower()}"
+                        ),
+                        "normalized_path": pattern_decision.normalized_path,
+                        "inventory_status": "excluded",
+                    },
+                )
+                self.logger.debug(
+                    "[GATE-4.5/DEPTH] depth=%d > MAX_DEPTH=%d, excluding: %s",
+                    self._task_depth + 1,
+                    settings.MAX_DEPTH,
+                    abs_url,
                 )
                 continue
 
