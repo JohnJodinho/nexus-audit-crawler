@@ -4,8 +4,10 @@
 ``/ready`` only returns 200 when all of them are up. The API lifespan calls
 :func:`ensure_core_dependencies` at boot and refuses to start when any core
 dependency is unreachable (Phase 1 findings L1/L10, John's Phase 2
-requirement). No secret value is ever included in a result or a log line:
-the Redis entry reports scheme/host/port only.
+requirement). The boot gate additionally runs an Appwrite write-scope
+canary (upload then delete a tiny probe file) after the read-only ping:
+``/health`` and ``/ready`` never write. No secret value is ever included
+in a result or a log line: the Redis entry reports scheme/host/port only.
 """
 
 from __future__ import annotations
@@ -115,6 +117,29 @@ async def ensure_core_dependencies(
     from app.observability import schedule_health_recording
 
     schedule_health_recording(results)
+    # Write-scope canary (boot gate only, never /health or /ready): the
+    # read-only ping above cannot tell a read-only API key from a
+    # read/write one, so prove the key can write to the Nexus bucket
+    # before serving. Runs only when every dependency already passed;
+    # a canary failure raises the same way any other dependency failure
+    # does. A transient Appwrite outage at boot fails startup here, the
+    # same as for the other dependencies (intended gate behaviour).
+    if dependencies_healthy(results):
+        client = appwrite if appwrite is not None else storage_client
+        try:
+            await asyncio.wait_for(
+                client.verify_write_scope(), timeout=_CHECK_TIMEOUT_SECONDS
+            )
+        except Exception as exc:  # noqa: BLE001 - boot gate must fail closed
+            log.error(
+                "[HEALTH] Appwrite write-scope canary FAILED: %s.",
+                type(exc).__name__,
+            )
+            raise RuntimeError(
+                "Appwrite write scope unavailable at startup: "
+                f"{type(exc).__name__}."
+            ) from exc
+        log.info("[HEALTH] Appwrite write-scope canary passed.")
     if not dependencies_healthy(results):
         failed = sorted(
             name for name, entry in results.items() if entry["status"] != "ok"
