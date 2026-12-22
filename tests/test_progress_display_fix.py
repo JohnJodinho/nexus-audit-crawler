@@ -80,6 +80,17 @@ def _result(**scalars):
     return res
 
 
+def _inventory_result(rows=()):
+    """Mock result for the inventory_counts() aggregate (N5).
+
+    ``GET .../status`` and ``GET .../summary`` run one extra aggregate
+    after their other queries; ``consolidate_crawl`` runs it after the
+    dropped-telemetry count. Tests that mock session.execute with a fixed
+    sequence must include this result in the right position.
+    """
+    return _result(all=list(rows))
+
+
 def _running_crawl(**overrides):
     now = datetime.datetime.now(datetime.UTC)
     kwargs = {
@@ -159,6 +170,7 @@ async def test_status_mid_crawl_reports_live_discovered_not_zero(fake_redis):
         [
             _result(scalar_one_or_none=crawl),
             _result(scalar_one=35),  # findings count
+            _inventory_result([("processed", None, 2)]),
         ]
     )
 
@@ -191,6 +203,7 @@ async def test_status_discovery_complete_once_workers_drained(fake_redis):
         [
             _result(scalar_one_or_none=crawl),
             _result(scalar_one=35),
+            _inventory_result([("processed", None, 0)]),
         ]
     )
 
@@ -217,6 +230,7 @@ async def test_status_finished_crawl_reports_final_total(fake_redis):
         [
             _result(scalar_one_or_none=crawl),
             _result(scalar_one=35),
+            _inventory_result([("processed", None, 6)]),
         ]
     )
 
@@ -237,6 +251,7 @@ async def test_status_durable_count_survives_flushed_redis_ledger(fake_redis):
         [
             _result(scalar_one_or_none=crawl),
             _result(scalar_one=10),
+            _inventory_result([("processed", None, 2)]),
         ]
     )
 
@@ -374,6 +389,7 @@ async def test_consolidation_finalises_pages_discovered(fake_redis):
             _result(scalar_one=6),  # pages processed
             _result(scalar_one=1),  # pages failed
             _result(scalar_one=2),  # telemetry dropped
+            _inventory_result([("processed", None, 6)]),  # inventory (N5)
             _result(all=[]),  # contacts rollup
             _result(all=[]),  # pages data
             _result(all=[]),  # anchor links
@@ -561,6 +577,7 @@ async def test_summary_route_reports_live_progress_mid_crawl(fake_redis):
             cat_res,  # category counts query
             sev_res,  # severity counts query
             top_res,  # top findings query
+            _inventory_result([("processed", None, 2)]),  # inventory (N5)
         ]
     )
 

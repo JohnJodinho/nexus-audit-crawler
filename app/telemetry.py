@@ -96,6 +96,8 @@ class DropReason(str, Enum):
     INVALID_SCHEME          = "INVALID_SCHEME"
     DENY_LIST               = "DENY_LIST"               # path matched DENY_PATTERN
     MAX_DEPTH_REACHED       = "MAX_DEPTH_REACHED"       # crawl depth limit hit
+    MAX_PAGES_REACHED       = "MAX_PAGES_REACHED"       # crawl page budget hit (worker Gate 3)
+    MAX_PAGES_PER_RUN_REACHED = "MAX_PAGES_PER_RUN_REACHED"  # per-process page cap hit (worker Gate 5)
     DUPLICATE               = "DUPLICATE"               # URL already queued this session
     CONTACT_EXTRACTED_EMAIL = "CONTACT_EXTRACTED_EMAIL" # mailto: -- email harvested
     CONTACT_EXTRACTED_PHONE = "CONTACT_EXTRACTED_PHONE" # tel:    -- phone harvested

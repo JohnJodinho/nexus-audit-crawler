@@ -296,7 +296,11 @@ async def test_get_crawl_status_completed(client: AsyncClient, mock_db_session: 
     res_findings = MagicMock()
     res_findings.scalar_one.return_value = 12
 
-    mock_db_session.execute.side_effect = [res_crawl, res_findings]
+    # N5: inventory_counts() aggregate runs after the findings count.
+    res_inventory = MagicMock()
+    res_inventory.all.return_value = [("processed", None, 5)]
+
+    mock_db_session.execute.side_effect = [res_crawl, res_findings, res_inventory]
 
     resp = await client.get(f"/api/crawls/{crawl_id}/status")
     assert resp.status_code == 200

@@ -33,6 +33,7 @@ import json
 import logging
 import socket
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import anyio
 import redis.asyncio as aioredis
@@ -54,9 +55,11 @@ from app.redis_client import (
     release_domain_slot,
     reserve_page_ticket,
     tasks_key,
+    telemetry_key,
     visited_key,
 )
 from app.spider import AuditSpider
+from app.telemetry import DropReason
 from app.utils.utilities import get_fingerprint, _route_to_dlq
 from app.config import settings
 
@@ -68,6 +71,47 @@ CRAWL_ID: str = settings.CRAWL_ID
 CONTAINER_ID: str = settings.HOSTNAME or socket.gethostname()
 
 _XREAD_BLOCK_MS: int = 5_000
+
+
+async def _emit_worker_drop(
+    redis: aioredis.Redis,
+    crawl_id: str,
+    url: str,
+    drop_reason: DropReason,
+) -> None:
+    """
+    Emit a telemetry drop event for a task the worker discards.
+
+    The persistence worker turns this into a ``DroppedTelemetry`` row and an
+    inventory update (``processing_status`` excluded, ``exclusion_reason`` =
+    the drop reason), so a discarded task is accounted for instead of being
+    silently left queued (N5: the depth gate used to XACK and continue with
+    no telemetry and no inventory update, leaving 45 rows queued forever on
+    finished crawl ce7f34b3-…). Telemetry must never crash the worker, so a
+    failed emit is logged and swallowed.
+    """
+    try:
+        parsed = urlparse(url)
+        origin = (
+            f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+            if parsed.netloc
+            else ""
+        )
+        await redis.xadd(
+            telemetry_key(crawl_id),
+            {
+                "schema_version": "1",
+                "crawl_id": crawl_id,
+                "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+                "target_url": url,
+                "drop_reason": drop_reason,
+                "normalized_origin": origin,
+                "normalized_path": parsed.path or "/",
+                "inventory_status": "excluded",
+            },
+        )
+    except Exception as exc:
+        log.warning("[WORKER] Telemetry drop event failed for %s: %s", url, exc)
 
 
 async def worker_loop(
@@ -212,6 +256,10 @@ async def worker_loop(
             continue
 
         # --- Gate 2: Depth ---------------------------------------------------
+        # Backstop for tasks that arrive over-depth from any producer other
+        # than the spider (the spider excludes them at discovery, Gate 4.5).
+        # The drop is recorded, not silent: the persistence worker marks the
+        # inventory row excluded with reason MAX_DEPTH_REACHED (N5).
         if depth > MAX_DEPTH:
             log.info(
                 "[WORKER:%s] [DEPTH] depth=%d > MAX_DEPTH=%d -- dropping: %s",
@@ -219,6 +267,9 @@ async def worker_loop(
                 depth,
                 MAX_DEPTH,
                 url,
+            )
+            await _emit_worker_drop(
+                redis, crawl_id, url, DropReason.MAX_DEPTH_REACHED
             )
             await redis.delete(_lock_key)
             await redis.xack(_tasks_stream, _consumer_group, message_id)
@@ -241,6 +292,13 @@ async def worker_loop(
                     worker_id,
                     GLOBAL_MAX_PAGES,
                     url,
+                )
+                # Same silent-leave-queued shape as the depth drop (N5): the
+                # URL was already written to the inventory as queued when
+                # discovered, so dropping it here without a record leaves
+                # the row queued forever. Record the exclusion instead.
+                await _emit_worker_drop(
+                    redis, crawl_id, url, DropReason.MAX_PAGES_REACHED
                 )
                 await redis.delete(_lock_key)
                 await redis.xack(_tasks_stream, _consumer_group, message_id)
@@ -300,16 +358,28 @@ async def worker_loop(
             if MAX_PAGES_PER_RUN > 0 and pages_processed >= MAX_PAGES_PER_RUN:
                 log.warning(
                     "[WORKER:%s] [BUDGET] MAX_PAGES_PER_RUN=%d reached -- "
-                    "re-queuing task and stopping.",
+                    "dropping task and stopping.",
                     worker_id,
                     MAX_PAGES_PER_RUN,
                 )
-                # Increment throttle_count so Gate 3 does not charge a second
-                # budget ticket when the next worker picks this task up.
-                requeue_payload: Dict[str, str] = dict(task_fields)
-                requeue_payload["schema_version"] = "1"
-                requeue_payload["throttle_count"] = str(throttle_count + 1)
-                await redis.xadd(_tasks_stream, requeue_payload)
+                # Do NOT re-queue the task: if every worker has hit the cap,
+                # a re-queued task is never picked up again, yet main()
+                # still sets workers_done, and the drain gate can then
+                # never hold, so the crawl stalls in running forever with
+                # the task's inventory row stuck queued (the same
+                # silent-leave-queued shape as N5, one level worse: the
+                # whole crawl stalls, not just the row). Drop it with a
+                # telemetry event instead, mirroring the Gate 3 budget
+                # drop: the persistence worker records it excluded with
+                # the reason, the crawl can drain and consolidate, and the
+                # operator sees exactly which URLs the per-run cap cut.
+                # The handoff to a still-live sibling worker is lost by
+                # this; the cap is a per-process safety valve and the run
+                # ends when all workers exit, so an unclaimed re-queue
+                # cannot be relied on.
+                await _emit_worker_drop(
+                    redis, crawl_id, url, DropReason.MAX_PAGES_PER_RUN_REACHED
+                )
                 break
 
             # Gate 6: Spider execution

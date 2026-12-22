@@ -20,6 +20,7 @@ from app.crawl_progress import (
     is_discovery_complete,
     live_pages_discovered,
 )
+from app.inventory import inventory_counts
 from app.models.schema import AuditFinding, Crawl, Page
 
 router = APIRouter()
@@ -116,6 +117,9 @@ async def get_crawl_summary(
     except Exception:
         pass
 
+    # Inventory accounting (N5), same source as GET .../status.
+    counts = await inventory_counts(db, crawl_uuid=crawl_uuid)
+
     return CrawlSummaryResponse(
         crawl_id=crawl_id,
         target_url=crawl.target_url,
@@ -133,4 +137,7 @@ async def get_crawl_summary(
         findings_count=sum(by_category.values()),
         discovery_complete=is_discovery_complete(crawl.status, workers_done),
         elapsed_seconds=elapsed_seconds(crawl.started_at, crawl.finished_at),
+        pages_excluded=counts["excluded"],
+        excluded_by_reason=counts["excluded_by_reason"],
+        pages_queued=counts["queued"],
     )

@@ -118,10 +118,84 @@ def _add_system_logs(connection: Connection) -> None:
     )
 
 
+def _reconcile_n5_depth_dropped_inventory(connection: Connection) -> None:
+    """Reconcile stale queued inventory rows left by the N5 depth drop.
+
+    Live bug, 20 Dec 2026: the spider enqueued over-depth links and wrote
+    queued inventory rows, but the worker's Gate 2 dropped them silently
+    (no telemetry, no inventory update), so they stayed ``queued`` forever
+    on finished crawls. The run log for GitHub Actions run #25 proves 45
+    ``[DEPTH] depth=3 > MAX_DEPTH=2`` drops for crawl
+    ``ce7f34b3-63ea-5f64-85af-a59baf727457`` (www.zibeh.ng), all
+    ``/apply?course=<slug>`` URLs linked from depth-2 course pages.
+
+    The predicate pins the migration to exactly those proven rows, and to
+    no others:
+
+    - the crawl is ``finished`` (it will never process anything again);
+    - the row is still ``queued``;
+    - the URL is ``/apply`` (the proven depth-3 family);
+    - the crawl's configured ``max_depth`` is 2, so a depth-3 discovery
+      is necessarily a depth-limit drop;
+    - no ``pages`` row exists for the URL, proving it was never processed.
+
+    Verified against live data before this migration was written: the
+    predicate matches exactly 45 rows, all on ``ce7f34b3-…``.
+
+    Deliberately NOT touched: the 213 queued rows on the four November
+    zibeh.ng crawls that DO have a matching ``pages`` row. Those URLs
+    were processed; their rows were simply never flipped from queued to
+    processed by the older code, which is a different defect (stale
+    marking, not dropped work) and needs its own backfill. Also not
+    touched: the 18 queued rows with no page row on the November crawls
+    (max_depth 3 to 4, so depth is not the cause there; the 15 on
+    ``becd192e-…`` look like page-budget drops at 100/100 pages, the other
+    3 are unexplained). Their causes are unestablished, so labelling
+    them depth drops would invent a cause.
+
+    Idempotent: the ``processing_status = 'queued'`` filter means a
+    re-run matches nothing.
+    """
+    result = connection.execute(
+        text(
+            """
+            UPDATE public.url_inventory AS i
+            SET processing_status = 'excluded',
+                discovery_status = 'excluded',
+                exclusion_reason = 'MAX_DEPTH_REACHED',
+                processed_at = now()
+            WHERE i.processing_status = 'queued'
+              AND i.normalized_path = '/apply'
+              AND EXISTS (
+                  SELECT 1 FROM public.crawls AS c
+                  WHERE c.id = i.crawl_id
+                    AND c.status = 'finished'
+                    -- Guard the cast: a malformed historical config must
+                    -- never fail the boot migration, so only numeric
+                    -- max_depth values are compared.
+                    AND (c.config ->> 'max_depth') ~ '^[0-9]+$'
+                    AND (c.config ->> 'max_depth')::int = 2
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.pages AS p
+                  WHERE p.crawl_id = i.crawl_id
+                    AND p.url = i.normalized_url
+              )
+            """
+        )
+    )
+    log.info(
+        "[DB] Migration 4 reconciled %s stale queued inventory row(s) "
+        "as depth-limit exclusions (N5).",
+        result.rowcount,
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
     (2, "add_page_html_file_id", _add_page_html_file_id),
     (3, "add_system_logs", _add_system_logs),
+    (4, "reconcile_n5_depth_dropped_inventory", _reconcile_n5_depth_dropped_inventory),
 )
 
 

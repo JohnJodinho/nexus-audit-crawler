@@ -28,6 +28,14 @@ async def test_consolidate_crawl_full_rollup():
     mock_dropped_res = MagicMock()
     mock_dropped_res.scalar_one.return_value = 1
 
+    # N5: inventory accounting aggregated by inventory_counts().
+    mock_inventory_res = MagicMock()
+    mock_inventory_res.all.return_value = [
+        ("processed", None, 2),
+        ("excluded", "MAX_DEPTH_REACHED", 3),
+        ("queued", None, 0),
+    ]
+
     mock_contacts_res = MagicMock()
     mock_contacts_res.all.return_value = [
         ("email", "info@example.com", 2),
@@ -83,6 +91,7 @@ async def test_consolidate_crawl_full_rollup():
         mock_pages_res,      # func.count(Page.id)
         mock_failed_res,     # func.count(DeadLetterTask.id)
         mock_dropped_res,    # func.count(DroppedTelemetry.id)
+        mock_inventory_res,  # inventory_counts() aggregate (N5)
         mock_contacts_res,   # contacts group_by
         mock_pages_data_res, # pages metadata
         mock_links_res,      # page_links anchor links
@@ -100,6 +109,11 @@ async def test_consolidate_crawl_full_rollup():
     assert report["pages_processed"] == 2
     assert report["pages_failed"] == 0
     assert report["telemetry_dropped"] == 1
+    # N5: the stored report accounts for excluded URLs (by reason) and
+    # still-queued URLs instead of leaving excluded ones inside queued.
+    assert report["pages_excluded"] == 3
+    assert report["excluded_by_reason"] == {"MAX_DEPTH_REACHED": 3}
+    assert report["pages_queued"] == 0
     assert report["contacts"]["total_unique_emails"] == 1
     assert report["contacts"]["total_unique_phones"] == 1
     assert report["health_scorecard"]["h1_coverage_pct"] == 100
