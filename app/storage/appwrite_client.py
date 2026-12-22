@@ -12,11 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from typing import Any, Optional
 
 from app.config import settings
 
 log = logging.getLogger("audit_crawler.storage")
+
+# Nexus-only prefix for boot-time write-scope canary files. It can never
+# collide with real crawl artifacts (md_, html_, shot_, hyd_, xhr_), so a
+# canary file is always recognisable — and removable — as a probe, not
+# crawl data. Appwrite is shared across projects; the canary writes only
+# to the configured Nexus bucket (self.bucket_id, from settings).
+_CANARY_FILE_PREFIX = "canary_"
 
 
 class AppwriteStorageClient:
@@ -133,6 +141,69 @@ class AppwriteStorageClient:
     def _sync_ping(self) -> None:
         storage = self._get_storage()
         storage.get_bucket(bucket_id=self.bucket_id)
+
+    async def verify_write_scope(self) -> None:
+        """Boot-time write-scope probe: upload then delete a tiny canary file.
+
+        The read-only ``ping()`` cannot tell a read-only API key from a
+        read/write one, so the boot gate calls this after ``ping()`` to
+        prove the key can actually write to the Nexus bucket. Raises
+        when storage is unconfigured, when the upload returns ``""``
+        (the unconfigured-client skip) or raises, or when the cleanup
+        delete fails. Delete scope is part of write scope, so a failed
+        cleanup fails startup rather than leaving an orphan file behind.
+
+        The file id is unique per boot (``canary_`` + 24 hex chars, 31
+        chars, inside Appwrite's 36-char limit) and carries the
+        Nexus-only prefix, so it cannot collide with real crawl files
+        or with a canary from another boot. The delete runs in a
+        ``finally`` block whenever an upload actually happened. Only the
+        configured Nexus bucket is ever written to. Runs only from the
+        boot gate, never from ``/health`` or ``/ready``.
+        """
+        if not self.is_configured:
+            raise RuntimeError("Appwrite storage is not configured.")
+        file_id = f"{_CANARY_FILE_PREFIX}{uuid.uuid4().hex[:24]}"
+        filename = f"{file_id}.txt"
+        uploaded = False
+        try:
+            try:
+                returned_id = await self.upload_bytes(
+                    file_id, filename, b"nexus-write-scope-canary\n", "text/plain"
+                )
+            except Exception as exc:  # noqa: BLE001 - canary must fail closed
+                log.error(
+                    "[STORAGE] Appwrite write-scope canary upload failed: %s.",
+                    type(exc).__name__,
+                )
+                raise RuntimeError(
+                    "Appwrite write-scope canary upload failed: "
+                    f"{type(exc).__name__}."
+                ) from exc
+            if not returned_id:
+                raise RuntimeError(
+                    "Appwrite write-scope canary upload returned no file id "
+                    "(storage unconfigured or upload skipped)."
+                )
+            uploaded = True
+        finally:
+            if uploaded:
+                try:
+                    await self.delete_file(file_id)
+                except Exception as exc:  # noqa: BLE001 - delete scope is write scope
+                    log.error(
+                        "[STORAGE] Appwrite write-scope canary cleanup failed: %s.",
+                        type(exc).__name__,
+                    )
+                    raise RuntimeError(
+                        "Appwrite write-scope canary cleanup failed: "
+                        f"{type(exc).__name__}; delete scope is part of "
+                        "write scope."
+                    ) from exc
+        log.info(
+            "[STORAGE] Appwrite write-scope canary passed for file %s.",
+            file_id,
+        )
 
     async def delete_file(self, file_id: str) -> None:
         """Delete one blob. Raises on failure so callers can record it."""
