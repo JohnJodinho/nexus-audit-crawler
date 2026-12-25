@@ -60,6 +60,7 @@ from app.redis_client import (
     telemetry_key,
 )
 
+from app.search_text import markdown_to_search_text
 from app.storage.appwrite_client import storage_client
 from app.utils.utilities import canonicalize_url, get_fingerprint
 from app.audit.rules import evaluate_findings
@@ -109,6 +110,13 @@ async def process_result_message(
     markdown_bytes: int = len(raw_markdown.encode("utf-8")) if raw_markdown else 0
     # Rough token count estimate (~4 chars per token)
     markdown_tokens: int = len(raw_markdown) // 4 if raw_markdown else 0
+    # Plain text for Postgres full-text search (query layer Phase 1).
+    # Stripped from the Markdown already in memory and capped at 200,000
+    # characters: the largest live page is 782,146 bytes of Markdown and
+    # a tsvector value has a size ceiling near 1 MB, so only the largest
+    # pages are affected (the average page is about 12 KB). Stored as
+    # NULL when a page has no Markdown.
+    search_text = markdown_to_search_text(raw_markdown) or None
 
     if raw_markdown:
         try:
@@ -264,6 +272,11 @@ async def process_result_message(
         markdown_byte_size=markdown_bytes,
         markdown_token_count=markdown_tokens,
         summary=payload.get("summary"),
+        # search_text goes in BOTH the insert values and the conflict
+        # update below. The summary column is missing from the update
+        # set, so a re-crawl never refreshes it; do not repeat that
+        # omission here, or re-crawled pages would keep stale search text.
+        search_text=search_text,
         json_state=json_state,
         hydration_state=hydration_state,
         xhr_payloads=xhr_payloads,
@@ -279,6 +292,7 @@ async def process_result_message(
             "html_file_id": html_file_id,
             "markdown_byte_size": markdown_bytes,
             "markdown_token_count": markdown_tokens,
+            "search_text": search_text,
             "json_state": json_state,
             "hydration_state": hydration_state,
             "xhr_payloads": xhr_payloads,

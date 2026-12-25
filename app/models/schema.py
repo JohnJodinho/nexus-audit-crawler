@@ -14,6 +14,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -23,7 +24,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -82,6 +83,24 @@ class Page(Base):
     markdown_token_count: Mapped[int] = mapped_column(Integer, default=0)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
+    # Plain page text for Postgres full-text search (query layer Phase 1).
+    # Written at persist time from the page Markdown; the backfill script
+    # fills it for pages crawled before this column existed. Empty when a
+    # page has no Markdown.
+    search_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Stored generated column, English stemming only in Phase 1. The
+    # expression must match migration 5 exactly, since a fresh database
+    # gets this column from create_all while an existing one gets it
+    # from the migration.
+    search_vector: Mapped[Optional[Any]] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector('english', coalesce(search_text, ''))",
+            persisted=True,
+        ),
+        nullable=True,
+    )
+
     # Structured JSON Extractions
     json_state: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
     hydration_state: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
@@ -97,6 +116,11 @@ class Page(Base):
 
     __table_args__ = (
         UniqueConstraint("crawl_id", "canonical_url", name="uq_crawl_canonical_url"),
+        # GIN index on the search vector only. A composite GIN index on
+        # (crawl_id, search_vector) would need the btree_gin extension
+        # for the uuid column, which is not installed, so Phase 1 keeps
+        # the vector index alone and the crawl filter stays a btree lookup.
+        Index("ix_pages_search_vector", "search_vector", postgresql_using="gin"),
     )
 
 

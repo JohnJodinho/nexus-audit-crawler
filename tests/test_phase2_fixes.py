@@ -280,7 +280,9 @@ async def test_search_total_is_full_match_count(client: AsyncClient, mock_db_ses
         metadata_={},
     )
     mock_rows = MagicMock()
-    mock_rows.scalars.return_value.all.return_value = [page]
+    # Phase 1: the rows query returns (page, rank, headline, is_fts, is_url)
+    # tuples via .all(), not Page objects via .scalars().all().
+    mock_rows.all.return_value = [(page, 0.5, "hello", True, False)]
     mock_db_session.execute.side_effect = [mock_crawl, mock_count, mock_rows]
 
     resp = await client.get(f"/api/crawls/{crawl_uuid}/search?q=example&limit=1")
