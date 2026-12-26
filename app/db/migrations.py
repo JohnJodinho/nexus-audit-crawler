@@ -41,6 +41,10 @@ def _apply_baseline(connection: Connection) -> None:
     """Create all SQLAlchemy-managed tables for a new or legacy database."""
     from app.models.schema import Base
 
+    if connection.dialect.name == "postgresql":
+        # The page_chunks embedding column is a pgvector VECTOR. The
+        # extension must exist before create_all renders that type.
+        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.create_all(connection)
 
 
@@ -191,11 +195,81 @@ def _reconcile_n5_depth_dropped_inventory(connection: Connection) -> None:
     )
 
 
+def _add_page_chunks(connection: Connection) -> None:
+    """Create ``public.page_chunks`` (query layer Phase 2, migration 6).
+
+    One row per frozen-config chunk of a crawled page: breadcrumb-prefixed
+    text capped at 512 tokens and 2048 characters, heading path, token
+    and char counts, source offsets for citations, a 768-dim BGE
+    embedding (NULL until embedded), and a generated tsvector over the
+    chunk text for the BM25 leg of hybrid retrieval.
+
+    Self-contained: it references only the chunks table itself and the
+    pages/crawls foreign keys. It does NOT reference ``pages.search_text``
+    or ``pages.search_vector`` (Phase 1 migration 5), so it applies
+    cleanly in the gap before PR #9 merges, when the local migration
+    list runs [..., 4, 6] and 5 slots in later. The generated column
+    expression must match the ``Computed`` expression on the PageChunk
+    model exactly.
+
+    Idempotent: the extension, table and indexes all use
+    ``IF NOT EXISTS``. The ivfflat vector index is built on an empty
+    table at migration time and fills as embeddings land.
+    """
+    connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.page_chunks (
+                id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                crawl_id        UUID NOT NULL REFERENCES public.crawls (id) ON DELETE CASCADE,
+                page_id         BIGINT NOT NULL REFERENCES public.pages (id) ON DELETE CASCADE,
+                chunk_index     INTEGER NOT NULL,
+                chunker_version VARCHAR(32) NOT NULL DEFAULT 'phase2-v1',
+                text            TEXT NOT NULL,
+                heading_path    TEXT[] NOT NULL DEFAULT '{}',
+                breadcrumb      TEXT NULL,
+                token_count     INTEGER NOT NULL DEFAULT 0,
+                char_count      INTEGER NOT NULL DEFAULT 0,
+                start_offset    INTEGER NULL,
+                end_offset      INTEGER NULL,
+                embedding       VECTOR(768) NULL,
+                search_vector   TSVECTOR GENERATED ALWAYS AS
+                    (to_tsvector('english', coalesce(text, ''))) STORED,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+                CONSTRAINT uq_page_chunk_version
+                    UNIQUE (page_id, chunk_index, chunker_version)
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_page_chunks_crawl_page "
+            "ON public.page_chunks (crawl_id, page_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_page_chunks_search_vector "
+            "ON public.page_chunks USING GIN (search_vector)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_page_chunks_embedding "
+            "ON public.page_chunks USING ivfflat (embedding vector_cosine_ops) "
+            "WITH (lists = 100)"
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
     (2, "add_page_html_file_id", _add_page_html_file_id),
     (3, "add_system_logs", _add_system_logs),
     (4, "reconcile_n5_depth_dropped_inventory", _reconcile_n5_depth_dropped_inventory),
+    (6, "add_page_chunks", _add_page_chunks),
 )
 
 
