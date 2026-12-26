@@ -191,11 +191,53 @@ def _reconcile_n5_depth_dropped_inventory(connection: Connection) -> None:
     )
 
 
+def _add_page_search_text_and_vector(connection: Connection) -> None:
+    """Add ``pages.search_text`` and a generated ``search_vector`` (Phase 1).
+
+    Content search for the query layer: ``search_text`` holds the stripped
+    plain text of the page Markdown, written at persist time, and
+    ``search_vector`` is a stored generated ``tsvector`` over it with
+    English stemming only in Phase 1. The vector is generated, so the
+    backfill and the worker only ever write ``search_text``.
+
+    The GIN index covers the vector alone. A composite GIN index on
+    (crawl_id, search_vector) would need the btree_gin extension for the
+    uuid column, which is not installed, so Phase 1 keeps the vector
+    index alone and the crawl filter stays a btree lookup.
+
+    Idempotent: the columns are added only when missing and the index
+    uses ``IF NOT EXISTS``. The generated column expression must match
+    the ``Computed`` expression on the Page model exactly, since a fresh
+    database gets the column from ``create_all`` while an existing one
+    gets it here.
+    """
+    from sqlalchemy import inspect
+
+    columns = {col["name"] for col in inspect(connection).get_columns("pages")}
+    if "search_text" not in columns:
+        connection.execute(text("ALTER TABLE pages ADD COLUMN search_text TEXT"))
+    if "search_vector" not in columns:
+        connection.execute(
+            text(
+                "ALTER TABLE pages ADD COLUMN search_vector TSVECTOR "
+                "GENERATED ALWAYS AS "
+                "(to_tsvector('english', coalesce(search_text, ''))) STORED"
+            )
+        )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_pages_search_vector "
+            "ON public.pages USING GIN (search_vector)"
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
     (2, "add_page_html_file_id", _add_page_html_file_id),
     (3, "add_system_logs", _add_system_logs),
     (4, "reconcile_n5_depth_dropped_inventory", _reconcile_n5_depth_dropped_inventory),
+    (5, "add_page_search_text_and_vector", _add_page_search_text_and_vector),
 )
 
 

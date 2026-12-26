@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, resolve_crawl_uuid
@@ -189,28 +189,62 @@ async def search_pages(
 ):
     crawl_uuid = await _require_crawl(db, crawl_id)
     term = f"%{q}%"
-    query = select(Page).where(
-        Page.crawl_id == crawl_uuid,
-        or_(Page.url.ilike(term), Page.canonical_url.ilike(term), Page.summary.ilike(term)),
+    # Full-text match over page content, English stemming only in Phase 1.
+    ts_query = func.plainto_tsquery("english", q)
+    fts_match = Page.search_vector.op("@@")(ts_query)
+    url_match = or_(Page.url.ilike(term), Page.canonical_url.ilike(term))
+    summary_match = Page.summary.ilike(term)
+    rank = func.ts_rank(Page.search_vector, ts_query)
+    headline = func.ts_headline("english", Page.search_text, ts_query)
+    query = (
+        select(
+            Page,
+            rank.label("rank"),
+            headline.label("snippet"),
+            fts_match.label("is_fts"),
+            url_match.label("is_url"),
+        )
+        .where(Page.crawl_id == crawl_uuid, or_(fts_match, url_match, summary_match))
     )
     # Total is the full match count, not the size of this page (P2-3).
+    # This stays the second execute call: no extra query may run before
+    # the count, or the mocked total-count test breaks its fixed order.
     total = (
         await db.execute(select(func.count()).select_from(query.subquery()))
     ).scalar_one()
-    rows = (await db.execute(query.order_by(Page.url).offset((page - 1) * limit).limit(limit))).scalars().all()
+    rows = (
+        await db.execute(
+            query.order_by(case((fts_match, 0), else_=1), desc(rank), Page.url)
+            .offset((page - 1) * limit)
+            .limit(limit)
+        )
+    ).all()
+    results = []
+    for row in rows:
+        page_row, _, page_headline, is_fts, is_url = row
+        if is_fts:
+            matched_in = "content"
+        elif is_url:
+            matched_in = "url"
+        else:
+            matched_in = "summary"
+        results.append(
+            {
+                "page_id": page_row.id,
+                "url": page_row.canonical_url,
+                "title": (page_row.metadata_ or {}).get("title"),
+                # ts_headline over search_text, which also fixes the
+                # always-empty snippet: summary is NULL on every live
+                # row. A URL-only or summary-only hit has no headline
+                # terms, so it falls back to the summary when one exists.
+                "snippet": page_headline or page_row.summary,
+                "matched_in": matched_in,
+            }
+        )
     return {
         "query": q,
         "total": total,
-        "results": [
-            {
-                "page_id": row.id,
-                "url": row.canonical_url,
-                "title": (row.metadata_ or {}).get("title"),
-                "snippet": row.summary,
-                "matched_in": "metadata",
-            }
-            for row in rows
-        ],
+        "results": results,
     }
 
 

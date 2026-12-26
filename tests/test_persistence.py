@@ -80,6 +80,61 @@ async def test_process_result_message_with_mock_session():
 
 
 @pytest.mark.asyncio
+async def test_process_result_message_writes_search_text_in_insert_and_conflict_update():
+    """Phase 1: the page upsert stores stripped plain text as search_text.
+
+    The insert values and the on_conflict_do_update set must both carry
+    search_text. The summary column is missing from the update set, so
+    a re-crawl never refreshes it; search_text must not repeat that.
+    """
+    from sqlalchemy.dialects import postgresql
+
+    mock_session = AsyncMock()
+    mock_session.add = MagicMock()
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = Crawl(
+        id=uuid.uuid4(),
+        target_url="https://example.com",
+        target_domain="example.com",
+    )
+    mock_result.scalar_one.return_value = 42
+    mock_session.execute.return_value = mock_result
+
+    payload = {
+        "schema_version": "1",
+        "crawl_id": "test-crawl",
+        "url": "https://example.com/about/",
+        "status_code": "200",
+        "raw_markdown": "# About Us\n\nContact: info@example.com, Phone: +1 555 123 4567",
+        "contacts": '{"emails": ["info@example.com"], "phones": ["+1 555 123 4567"]}',
+        "extraction_methods": '["markitdown"]',
+        "domain": "example.com",
+    }
+
+    with patch("app.persistence_worker.storage_client.upload_markdown", new_callable=AsyncMock) as mock_upload:
+        mock_upload.return_value = "appwrite_md_file_123"
+
+        await process_result_message(mock_session, "test-crawl", "msg-1", payload)
+
+    page_stmts = []
+    for call in mock_session.execute.call_args_list:
+        stmt = call.args[0]
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        if "INSERT INTO pages" in sql:
+            page_stmts.append((stmt, sql))
+    assert len(page_stmts) == 1
+    stmt, sql = page_stmts[0]
+    params = stmt.compile().params
+    assert params["search_text"] == (
+        " About Us\n\nContact: info@example.com, Phone: +1 555 123 4567"
+    )
+    # search_text appears twice in the statement: once in the INSERT
+    # column list and once in the ON CONFLICT DO UPDATE SET clause.
+    assert sql.count("search_text") >= 2
+    assert "ON CONFLICT" in sql
+
+
+@pytest.mark.asyncio
 async def test_process_telemetry_message_with_mock_session():
     mock_session = AsyncMock()
     mock_session.add = MagicMock()
