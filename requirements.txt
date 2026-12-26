@@ -17,6 +17,7 @@ pillow
 asyncpg
 sqlalchemy[asyncio]
 appwrite
+pgvector
 
 # API & Server (Phase 3 & 4)
 fastapi

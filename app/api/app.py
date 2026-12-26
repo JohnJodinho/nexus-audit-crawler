@@ -40,6 +40,7 @@ from app.api.routes import (
     graph,
     inspection,
     pages,
+    retrieval,
     status as status_route,
     summary,
     telemetry,
@@ -433,6 +434,7 @@ def create_app() -> FastAPI:
     app.include_router(findings.router, tags=["Findings"], **protected_router_options)
     app.include_router(pages.router, tags=["Pages"], **protected_router_options)
     app.include_router(inspection.router, tags=["Inspection"], **protected_router_options)
+    app.include_router(retrieval.router, tags=["Retrieval"], **protected_router_options)
     app.include_router(
         inspection.url_rules_router,
         prefix="/api",

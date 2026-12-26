@@ -14,6 +14,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -23,7 +24,8 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR, UUID
+from pgvector.sqlalchemy import Vector
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -97,6 +99,73 @@ class Page(Base):
 
     __table_args__ = (
         UniqueConstraint("crawl_id", "canonical_url", name="uq_crawl_canonical_url"),
+    )
+
+
+class PageChunk(Base):
+    """One frozen-config chunk of a crawled page (query layer Phase 2).
+
+    ``text`` is the embedded text: heading breadcrumb plus body, capped
+    at 512 tokens and 2048 characters so it always fits the BGE service
+    limits. ``embedding`` is a 768-dim BGE vector, NULL until the chunk
+    is embedded (the persistence worker chunks at persist time; the
+    backfill script and a later embed step fill vectors). ``embedding``
+    is NULL on purpose, not zero-filled, so retrieval can tell embedded
+    chunks from unembedded ones and degrade to BM25-only.
+
+    ``search_vector`` is a stored generated tsvector over this chunk's
+    own text only. It does not reference ``pages.search_text`` or
+    ``pages.search_vector`` (Phase 1 migration 5), so migration 6 is
+    self-contained and applies cleanly whether or not migration 5 has
+    landed yet. The expression must match migration 6 exactly, since a
+    fresh database gets the column from ``create_all`` while an
+    existing one gets it from the migration.
+
+    ``chunker_version`` stamps the chunking config that produced the
+    chunk. A re-crawl replaces a page's chunks; the backfill script
+    skips pages already chunked at the current version.
+    """
+
+    __tablename__ = "page_chunks"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    crawl_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("crawls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    page_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("pages.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    chunker_version: Mapped[str] = mapped_column(String(32), nullable=False, default="phase2-v1")
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    heading_path: Mapped[List[str]] = mapped_column(ARRAY(String), default=list)
+    breadcrumb: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    token_count: Mapped[int] = mapped_column(Integer, default=0)
+    char_count: Mapped[int] = mapped_column(Integer, default=0)
+    start_offset: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    end_offset: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    embedding: Mapped[Optional[Any]] = mapped_column(Vector(768), nullable=True)
+    search_vector: Mapped[Optional[Any]] = mapped_column(
+        TSVECTOR,
+        Computed(
+            "to_tsvector('english', coalesce(text, ''))",
+            persisted=True,
+        ),
+        nullable=True,
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), default=func.now()
+    )
+
+    page: Mapped[Page] = relationship("Page", backref="chunks")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "page_id", "chunk_index", "chunker_version",
+            name="uq_page_chunk_version",
+        ),
+        Index("ix_page_chunks_crawl_page", "crawl_id", "page_id"),
+        Index("ix_page_chunks_search_vector", "search_vector", postgresql_using="gin"),
     )
 
 

@@ -28,10 +28,11 @@ import sys
 from typing import Any, Dict, Optional
 
 import redis.asyncio as aioredis
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import settings
+from app.chunking import CHUNKER_VERSION, chunk_markdown
 from app.crawl_progress import TERMINAL_STATUSES
 from app.inventory import upsert_inventory
 from app.db.engine import get_sessionmaker
@@ -39,6 +40,7 @@ from app.models.schema import (
     AuditFinding,
     Crawl,
     Page,
+    PageChunk,
     PageContact,
     PageLink,
     init_db,
@@ -290,6 +292,47 @@ async def process_result_message(
 
     page_res = await session.execute(page_stmt)
     page_id = page_res.scalar_one()
+
+    # 3b. Chunk the page Markdown for the query layer (Phase 2). Chunks
+    # are written in the same transaction as the page row, so a page is
+    # never persisted without its chunks. A re-crawl replaces the page's
+    # chunks wholesale, which also drops chunks stamped with an older
+    # chunker version. Embeddings are NOT computed here: the worker must
+    # stay fast and must not fail a persist on a Space outage, so
+    # embedding stays NULL until the backfill script (or a later embed
+    # step) fills it, and retrieval degrades to BM25-only meanwhile.
+    if raw_markdown:
+        page_title = ""
+        if isinstance(metadata, dict):
+            page_title = str(metadata.get("title") or "")
+        chunks = chunk_markdown(raw_markdown, page_title=page_title, page_url=canonical)
+        if chunks:
+            await session.execute(
+                delete(PageChunk).where(PageChunk.page_id == page_id)
+            )
+            for chunk in chunks:
+                session.add(
+                    PageChunk(
+                        crawl_id=crawl_uuid,
+                        page_id=page_id,
+                        chunk_index=chunk.index,
+                        chunker_version=CHUNKER_VERSION,
+                        text=chunk.text,
+                        heading_path=chunk.heading_path,
+                        breadcrumb=chunk.breadcrumb or None,
+                        token_count=chunk.token_count,
+                        char_count=chunk.char_count,
+                        start_offset=chunk.start_offset,
+                        end_offset=chunk.end_offset,
+                        embedding=None,
+                    )
+                )
+            log.info(
+                "[PERSIST] Wrote %d chunk(s) for page %s (page_id=%s)",
+                len(chunks),
+                canonical,
+                page_id,
+            )
     for link in discovered_links:
         if not isinstance(link, dict) or not link.get("url"):
             continue
