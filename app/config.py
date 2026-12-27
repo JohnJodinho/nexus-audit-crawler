@@ -73,6 +73,14 @@ class Settings(BaseSettings):
     APP_WRITE_BUCKET_ID: str = ""
 
     # -----------------------------------------------------------------------
+    # Query layer embedding service (Phase 2)
+    # -----------------------------------------------------------------------
+    # Public Space endpoint for the BGE/reranker/NER service. The key is
+    # a secret and comes from the environment only, never hard-coded.
+    EMBEDDING_API_URL: str = "https://johnalbarkaibrahim-sentimentscope.hf.space"
+    EMBEDDING_API_KEY: str = ""
+
+    # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
     # -----------------------------------------------------------------------
     SCREENSHOT_ENABLED: bool = False
