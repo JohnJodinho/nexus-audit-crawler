@@ -61,13 +61,18 @@ jobs:
           pip install -r requirements.txt
 
       - name: Check EMBEDDING_API_KEY secret
-        if: ${{ (inputs.backfill == 'both' || inputs.backfill == 'chunks') && secrets.EMBEDDING_API_KEY == '' }}
+        if: ${{ inputs.backfill == 'both' || inputs.backfill == 'chunks' }}
+        env:
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
         run: |
-          echo "EMBEDDING_API_KEY repo secret is missing."
-          echo "Add it in GitHub Settings > Secrets and variables > Actions"
-          echo "before dispatching a run that includes chunks."
-          echo "The value is the NEXUS_API_KEY already saved in the Hugging Face Space."
-          exit 1
+          if [ -z "$EMBEDDING_API_KEY" ]; then
+            echo "EMBEDDING_API_KEY repo secret is missing."
+            echo "Add it in GitHub Settings > Secrets and variables > Actions"
+            echo "before dispatching a run that includes chunks."
+            echo "The value is the NEXUS_API_KEY already saved in the Hugging Face Space."
+            exit 1
+          fi
+          echo "EMBEDDING_API_KEY is set."
 
       - name: Backfill search text
         if: ${{ inputs.backfill == 'both' || inputs.backfill == 'search_text' }}
