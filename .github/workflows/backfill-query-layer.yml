@@ -67,6 +67,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Show database target (no password)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python - <<'EOF'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ.get("DATABASE_URL", ""))
+          print("scheme:", u.scheme)
+          print("host:", u.hostname)
+          print("port:", u.port)
+          print("user:", u.username)
+          print("database:", u.path.lstrip("/"))
+          print("password set:", bool(u.password))
+          EOF
+
       - name: Check EMBEDDING_API_KEY secret
         if: ${{ inputs.backfill == 'both' || inputs.backfill == 'chunks' }}
         env:
