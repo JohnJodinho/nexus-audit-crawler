@@ -45,6 +45,13 @@ jobs:
     name: Backfill search text and chunks
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    env:
+      # The scripts import the app package, and running
+      # python scripts/backfill_*.py puts scripts/ on sys.path, not
+      # the repo root. PYTHONPATH puts the repo root back so the
+      # app package imports. Without this the run fails at once
+      # with ModuleNotFoundError: No module named 'app'.
+      PYTHONPATH: ${{ github.workspace }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
