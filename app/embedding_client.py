@@ -16,8 +16,11 @@ Bearer key auth. Contract, verified live 25 Dec 2026:
   Institute of Technology"); leading articles are stripped when clean
   names are stored.
 
-Retries cover 503/504 only. A 401 is a loud failure: the key is wrong
-or missing, and retrying cannot fix it.
+Retries cover 503/504 only, plus 429 rate limiting: the service allows
+60 requests a minute per key, and a burst (for example the backfill's
+chunk-by-chunk retry) is answered with 429, so the client waits out the
+limit window instead of crashing the caller. A 401 is a loud failure:
+the key is wrong or missing, and retrying cannot fix it.
 """
 
 from __future__ import annotations
@@ -143,6 +146,17 @@ class EmbeddingClient:
                     )
                 if response.status_code in RETRY_STATUSES and attempt < MAX_RETRIES:
                     await asyncio.sleep(2**attempt)
+                    continue
+                if response.status_code == 429 and attempt < MAX_RETRIES:
+                    # Rate limited: wait out the window (the service's
+                    # Retry-After when it sends one, else 60 seconds,
+                    # the length of its per-minute window) and retry.
+                    retry_after = response.headers.get("retry-after")
+                    try:
+                        wait = float(retry_after) if retry_after else 60.0
+                    except ValueError:
+                        wait = 60.0
+                    await asyncio.sleep(wait)
                     continue
                 if response.status_code >= 400:
                     raise EmbeddingError(

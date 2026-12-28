@@ -204,6 +204,41 @@ async def test_embed_401_is_a_loud_auth_error():
         await client.embed_query("hello")
 
 
+async def test_embed_429_waits_and_retries(monkeypatch):
+    calls: list[int] = []
+    vector = [0.1] * 768
+    slept: list[float] = []
+
+    async def _sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr("app.embedding_client.asyncio.sleep", _sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) <= 2:
+            return httpx.Response(429, json={"error": "rate_limited"})
+        return httpx.Response(200, json={"data": [{"embedding": vector}]})
+
+    client = _mock_client(handler)
+    vectors = await client.embed_query("hello")
+    assert len(vectors) == 768
+    assert len(calls) == 3
+    assert slept == [60.0, 60.0]
+
+
+async def test_embed_429_exhausted_raises(monkeypatch):
+    async def _sleep(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.embedding_client.asyncio.sleep", _sleep)
+    client = _mock_client(
+        lambda request: httpx.Response(429, json={"error": "rate_limited"})
+    )
+    with pytest.raises(EmbeddingError, match="429"):
+        await client.embed_query("hello")
+
+
 async def test_embed_retries_503_then_succeeds():
     attempts = {"n": 0}
     vector = [0.2] * 768

@@ -241,9 +241,17 @@ async def main() -> int:
                             f"EMBED page {page.id}: page-level call failed "
                             f"({exc}); retrying chunk by chunk."
                         )
-                        vectors = await _embed_chunks_with_fallback(
-                            embed_client, chunks
-                        )
+                        try:
+                            vectors = await _embed_chunks_with_fallback(
+                                embed_client, chunks
+                            )
+                        except Exception as fallback_exc:  # noqa: BLE001 - one bad page must not stop the run
+                            print(
+                                f"EMBED FAILED page {page.id}: chunk-by-chunk "
+                                f"retry failed ({fallback_exc}); chunks left "
+                                "unembedded."
+                            )
+                            vectors = [None] * len(chunks)
                     failed = sum(1 for vector in vectors if vector is None)
                     if failed:
                         print(
