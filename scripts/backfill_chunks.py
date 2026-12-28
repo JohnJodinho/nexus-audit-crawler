@@ -204,11 +204,22 @@ async def main() -> int:
                     )
                     skipped += 1
                     continue
+                markdown = blob.decode("utf-8", errors="replace")
+                if "\x00" in markdown:
+                    # The stored blob is binary (an image or PDF saved as
+                    # a page), not Markdown. Chunking it would only store
+                    # junk.
+                    print(
+                        f"SKIP page {page.id}: blob "
+                        f"{page.markdown_file_id} looks binary, not text."
+                    )
+                    skipped += 1
+                    continue
                 title = ""
                 if isinstance(page.metadata_, dict):
                     title = str(page.metadata_.get("title") or "")
                 chunks = chunk_markdown(
-                    blob.decode("utf-8", errors="replace"),
+                    markdown,
                     page_title=title,
                     page_url=page.canonical_url,
                 )

@@ -23,10 +23,16 @@ SEARCH_TEXT_MAX_CHARS = 200_000
 
 
 def markdown_to_search_text(markdown: str | None) -> str:
-    """Strip Markdown to plain searchable text, capped at SEARCH_TEXT_MAX_CHARS."""
+    """Strip Markdown to plain searchable text, capped at SEARCH_TEXT_MAX_CHARS.
+
+    NUL bytes are stripped: Postgres rejects 0x00 in a UTF8 text column,
+    and a crawled file URL (an image, a PDF) can carry binary bytes into
+    the stored text. The caller decides whether a binary-looking page is
+    skipped; this function only guarantees the result is storable.
+    """
     if not markdown:
         return ""
-    text = markdown
+    text = markdown.replace("\x00", "")
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"```(?:[^\n]*)\n?", "", text)

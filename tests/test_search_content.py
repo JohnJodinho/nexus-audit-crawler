@@ -253,6 +253,14 @@ def test_markdown_to_search_text_caps_at_200k_chars():
     assert SEARCH_TEXT_MAX_CHARS == 200_000
 
 
+def test_markdown_to_search_text_strips_nul_bytes():
+    # A crawled file URL (an image, a PDF) can carry binary bytes into
+    # the stored text, and Postgres rejects 0x00 in a UTF8 text column.
+    text = markdown_to_search_text("plain\x00text\x00here")
+    assert "\x00" not in text
+    assert text == "plaintexthere"
+
+
 def test_markdown_to_search_text_empty_in_gives_empty_out():
     assert markdown_to_search_text("") == ""
     assert markdown_to_search_text(None) == ""
