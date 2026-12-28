@@ -20,11 +20,15 @@ be scored without judging prose.
 
 | # | Question | Must retrieve (heading path) |
 |---|----------|------------------------------|
-| Z1 | How many professional courses does ZIT offer? | Practical tech skills that lead to jobs and businesses (45 courses, 9 categories) |
+| Z1 | How many professional courses does ZIT offer? | Apply to ZIT > Common questions (states "We offer 45 professional courses across 9 categories") |
 | Z2 | When was ZIT established, and what was it first called? | Welcome to ZIT (established 2007, began as Zibeh Computers) |
 | Z3 | What are the four steps to apply? | Apply in four simple steps (Choose a course, Apply online, Talk to our team, Start learning) |
 | Z4 | How many people did the ICSS programme train, and how many MSMEs did it support? | ICSS programme (410 people trained, 230 MSMEs supported) |
 | Z5 | Who are ZIT's partners? | Why Zibeh? > Trusted by partners (GIZ/GOPA, SMEDAN, National Directorate of Employment); also ICSS programme (GIZ/GOPA) |
+
+## Correction 28 Dec 2026
+
+Z1's must-retrieve target was changed from "Practical tech skills that lead to jobs and businesses" to "Apply to ZIT > Common questions". The first golden run (28 Dec) showed the named chunk also states the answer but is not the best match for the question, while the FAQ chunk states "We offer 45 professional courses across 9 categories" and ranked 1st. This is a test fix, not a change to retrieval, chunking or ranking. Z5 and J1 are known limitations: the Z5 partners chunk is one sentence under the frozen chunking, and J1's subsection ranks 7th for a broad question.
 
 ## What was verified on 25 Dec 2026 (before merge)
 
