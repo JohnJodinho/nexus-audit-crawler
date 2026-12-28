@@ -21,9 +21,21 @@ Embeddings are NOT filled by default: the worker stores chunks with a
 NULL embedding, and retrieval degrades to BM25-only until vectors land.
 Pass ``--embed`` to also embed each page's chunks through the embedding
 service (BGE, batches of 8) and store the vectors. ``--embed`` needs
-EMBEDDING_API_URL and EMBEDDING_API_KEY set, and a page whose embed
-call fails keeps its chunks unembedded and is reported, not retried
-here; re-run with ``--embed`` to pick it up.
+EMBEDDING_API_URL and EMBEDDING_API_KEY set.
+
+Two failure modes are handled, not retried blindly. First, a page
+whose chunks exist but have NULL embeddings is picked up again by a
+later ``--embed`` run: the skip check only skips a page when every
+chunk at the current version already has an embedding. Second, one
+over-long chunk must not lose the whole page: the chunker caps chunks
+at 512 tokens by its own ``len(text) // 4`` estimate, but the service
+counts tokens with the BGE tokenizer, so a chunk near the cap can be
+rejected with ``too_many_tokens``. When the page-level embed call
+fails, chunks are embedded one at a time, and a chunk the service
+rejects as too long is retried from truncated text (1600, then 1200,
+then 800 characters). Only the embedded text is truncated; the stored
+chunk text is unchanged. A chunk that still fails stays unembedded
+and is reported, and a later run picks it up again.
 """
 
 from __future__ import annotations
@@ -32,12 +44,52 @@ import argparse
 import asyncio
 import sys
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.chunking import CHUNKER_VERSION, chunk_markdown
 from app.db.engine import close_engine, get_sessionmaker
 from app.models.schema import Page, PageChunk
 from app.storage.appwrite_client import storage_client
+
+# Character lengths to retry an over-long chunk from, longest first.
+# The service limit is 2048 chars / 512 tokens, but a chunk at the
+# chunker's 512-token estimate can still be over the service's own
+# token count, so truncation has to go well under the char limit.
+_EMBED_TRUNCATION_LIMITS = (1600, 1200, 800)
+
+
+async def _embed_one_chunk(embed_client, text: str) -> list[float] | None:
+    """Embed one chunk, truncating only when the service says too long.
+
+    Returns None when every truncation is still rejected; other errors
+    (auth, service down) are raised, never silently swallowed.
+    """
+    try:
+        return (await embed_client.embed_documents([text]))[0]
+    except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
+        if "too_many_tokens" not in str(exc):
+            raise
+    for limit in _EMBED_TRUNCATION_LIMITS:
+        try:
+            return (await embed_client.embed_documents([text[:limit]]))[0]
+        except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
+            if "too_many_tokens" not in str(exc):
+                raise
+    return None
+
+
+async def _embed_chunks_with_fallback(
+    embed_client, chunks
+) -> list[list[float] | None]:
+    """Embed a page's chunks one at a time.
+
+    The page-level call fails as a whole when one chunk is too long,
+    so a single over-long chunk must not lose the page's other chunks.
+    """
+    vectors: list[list[float] | None] = []
+    for chunk in chunks:
+        vectors.append(await _embed_one_chunk(embed_client, chunk.text))
+    return vectors
 
 
 async def main() -> int:
@@ -99,19 +151,50 @@ async def main() -> int:
             embedded_pages = 0
             embed_failed = 0
             for page in pages:
-                already = (
-                    await session.execute(
-                        select(PageChunk.id)
-                        .where(
-                            PageChunk.page_id == page.id,
-                            PageChunk.chunker_version == CHUNKER_VERSION,
+                if embed_client is not None:
+                    # With --embed, a page is done only when every chunk
+                    # at the current version has an embedding. A page
+                    # whose chunks were stored before an embed failure
+                    # must be picked up again, not skipped forever.
+                    unembedded = (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(PageChunk)
+                            .where(
+                                PageChunk.page_id == page.id,
+                                PageChunk.chunker_version == CHUNKER_VERSION,
+                                PageChunk.embedding.is_(None),
+                            )
                         )
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                if already is not None:
-                    skipped += 1
-                    continue
+                    ).scalar_one()
+                    embedded = (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(PageChunk)
+                            .where(
+                                PageChunk.page_id == page.id,
+                                PageChunk.chunker_version == CHUNKER_VERSION,
+                                PageChunk.embedding.is_not(None),
+                            )
+                        )
+                    ).scalar_one()
+                    if embedded > 0 and unembedded == 0:
+                        skipped += 1
+                        continue
+                else:
+                    already = (
+                        await session.execute(
+                            select(PageChunk.id)
+                            .where(
+                                PageChunk.page_id == page.id,
+                                PageChunk.chunker_version == CHUNKER_VERSION,
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if already is not None:
+                        skipped += 1
+                        continue
                 try:
                     blob = await storage_client.download_bytes(page.markdown_file_id)
                 except Exception as exc:  # noqa: BLE001 - one bad page must not stop the run
@@ -136,14 +219,26 @@ async def main() -> int:
                 await session.execute(
                     delete(PageChunk).where(PageChunk.page_id == page.id)
                 )
-                vectors: list[list[float]] | None = None
+                vectors: list[list[float] | None] | None = None
                 if embed_client is not None:
                     try:
                         vectors = await embed_client.embed_documents(
                             [chunk.text for chunk in chunks]
                         )
-                    except Exception as exc:  # noqa: BLE001 - keep chunks, report the page
-                        print(f"EMBED FAILED page {page.id}: {exc}")
+                    except Exception as exc:  # noqa: BLE001 - one bad chunk must not lose the page
+                        print(
+                            f"EMBED page {page.id}: page-level call failed "
+                            f"({exc}); retrying chunk by chunk."
+                        )
+                        vectors = await _embed_chunks_with_fallback(
+                            embed_client, chunks
+                        )
+                    failed = sum(1 for vector in vectors if vector is None)
+                    if failed:
+                        print(
+                            f"EMBED FAILED page {page.id}: {failed} of "
+                            f"{len(chunks)} chunks left unembedded."
+                        )
                         embed_failed += 1
                 for chunk, vector in zip(
                     chunks,
@@ -167,7 +262,9 @@ async def main() -> int:
                     )
                 await session.commit()
                 chunked += 1
-                if vectors is not None:
+                if vectors is not None and all(
+                    vector is not None for vector in vectors
+                ):
                     embedded_pages += 1
     finally:
         await close_engine()

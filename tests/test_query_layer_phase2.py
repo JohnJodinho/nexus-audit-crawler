@@ -8,6 +8,7 @@ the persistence wiring, and migration 6.
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -30,11 +31,16 @@ from app.chunking import (
 from app.embedding_client import (
     EmbeddingAuthError,
     EmbeddingClient,
+    EmbeddingError,
     strip_leading_article,
 )
 from app.models.schema import Page, PageChunk
 from app.persistence_worker import process_result_message
 from app.retrieval import fuse_bm25_vector, reciprocal_rank_fusion
+from scripts.backfill_chunks import (
+    _embed_chunks_with_fallback,
+    _embed_one_chunk,
+)
 
 LONG_PARA = " ".join(["word"] * 600)
 LONG_DOC = (
@@ -523,3 +529,57 @@ def test_migration_6_registered_and_self_contained():
     assert "search_text" not in statements
     assert "coalesce(text, '')" in statements
     assert "uq_page_chunk_version" in statements
+
+
+# ---------------------------------------------------------------------------
+# Backfill chunks: embed fallback for over-long chunks
+# ---------------------------------------------------------------------------
+
+
+class _StubEmbedClient:
+    """Fake embed client that rejects texts over a char limit."""
+
+    def __init__(self, limit: int = 1800):
+        self.limit = limit
+        self.seen_lengths: list[int] = []
+
+    async def embed_documents(self, texts):
+        for text in texts:
+            self.seen_lengths.append(len(text))
+            if len(text) > self.limit:
+                raise EmbeddingError(
+                    'Embedding service returned 400 for /v1/embeddings: '
+                    '{"error":"too_many_tokens"}'
+                )
+        return [[0.1] * 768 for _ in texts]
+
+
+def _fake_chunk(text: str):
+    return SimpleNamespace(text=text)
+
+
+async def test_backfill_embed_fallback_truncates_over_long_chunk():
+    # A 2032-char chunk passes the len//4 estimate (508 tokens) but the
+    # service's own tokenizer counts it over 512, so it is rejected.
+    # The fallback must embed it from truncated text, not lose the page.
+    stub = _StubEmbedClient(limit=1800)
+    chunks = [_fake_chunk("hello"), _fake_chunk("x" * 2032)]
+    vectors = await _embed_chunks_with_fallback(stub, chunks)
+    assert len(vectors) == 2
+    assert all(vector is not None and len(vector) == 768 for vector in vectors)
+    assert 2032 in stub.seen_lengths
+    assert 1600 in stub.seen_lengths
+
+
+async def test_backfill_embed_fallback_leaves_chunk_unembedded_when_still_too_long():
+    stub = _StubEmbedClient(limit=0)
+    assert await _embed_one_chunk(stub, "x" * 2032) is None
+
+
+async def test_backfill_embed_fallback_raises_non_token_errors():
+    class _AuthStub:
+        async def embed_documents(self, texts):
+            raise EmbeddingAuthError("Embedding service rejected the API key (401).")
+
+    with pytest.raises(EmbeddingAuthError):
+        await _embed_one_chunk(_AuthStub(), "hello")
