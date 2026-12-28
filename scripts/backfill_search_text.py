@@ -81,19 +81,34 @@ async def main() -> int:
                     print(f"SKIP page {page_id}: download failed for {file_id}: {exc}")
                     skipped += 1
                     continue
-                text = markdown_to_search_text(
-                    blob.decode("utf-8", errors="replace")
-                ) or None
-                if text is None:
-                    print(f"SKIP page {page_id}: blob {file_id} has no text.")
+                decoded = blob.decode("utf-8", errors="replace")
+                if "\x00" in decoded:
+                    # The stored blob is binary (an image or PDF saved as
+                    # a page), not Markdown. Storing its bytes as search
+                    # text would only pollute the index.
+                    print(
+                        f"SKIP page {page_id}: blob {file_id} looks binary, "
+                        "not text."
+                    )
                     skipped += 1
                     continue
-                await session.execute(
-                    update(Page)
-                    .where(Page.id == page_id)
-                    .values(search_text=text)
-                )
-                await session.commit()
+                try:
+                    text = markdown_to_search_text(decoded) or None
+                    if text is None:
+                        print(f"SKIP page {page_id}: blob {file_id} has no text.")
+                        skipped += 1
+                        continue
+                    await session.execute(
+                        update(Page)
+                        .where(Page.id == page_id)
+                        .values(search_text=text)
+                    )
+                    await session.commit()
+                except Exception as exc:  # noqa: BLE001 - one bad page must not stop the run
+                    await session.rollback()
+                    print(f"SKIP page {page_id}: update failed: {exc}")
+                    skipped += 1
+                    continue
                 updated += 1
     finally:
         await close_engine()
