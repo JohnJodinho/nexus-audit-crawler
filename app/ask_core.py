@@ -8,11 +8,14 @@ import: ask.py imports run_multi_hop from app.multi_hop, and
 multi_hop imports these helpers from here.
 
 The coverage gate is a fixed threshold: a reranked top chunk counts
-as covering the question when its rerank score is above zero. When
-the retriever is not reranking (BM25-only mode), any returned chunk
-counts as covering, because BM25 only returns chunks that matched
-the query terms. This threshold is fixed and explicit; it is not
-tuned per question.
+as covering the question when its rerank score is above the
+threshold. When the retriever is not reranking (BM25-only mode), any
+returned chunk counts as covering, because BM25 only returns chunks
+that matched the query terms. The threshold is fixed and explicit; it
+is not tuned per question. It is RERANK_RELEVANCE_THRESHOLD in the
+environment, with a code default of -4.0, measured live 29 Dec 2026
+from the golden 10 (answered, lowest top score 2.50) and 8
+unanswered questions (highest top score -10.24).
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from app.config import settings
 from app.embedding_client import (
     EmbeddingError,
     embedding_configured,
@@ -28,9 +32,6 @@ from app.embedding_client import (
 
 log = logging.getLogger("audit_crawler.ask_core")
 
-# Fixed coverage gate. A reranked top chunk covers the question when
-# its cross-encoder score is above zero (relevant rather than not).
-RERANK_RELEVANCE_THRESHOLD = 0.0
 NOT_STATED_ANSWER = "The site does not say."
 
 
@@ -61,7 +62,7 @@ def _covers(retrieval: dict[str, Any]) -> bool:
         return False
     if retrieval.get("reranked"):
         top_score = results[0].get("rerank_score")
-        return top_score is not None and top_score > RERANK_RELEVANCE_THRESHOLD
+        return top_score is not None and top_score > settings.RERANK_RELEVANCE_THRESHOLD
     return True
 
 

@@ -294,7 +294,7 @@ async def test_multi_hop_partial_when_one_hop_uncovered(mock_db_session):
         [_result(1, "We are a technology institute.", rerank_score=0.9)]
     )
     bare = _retrieval(
-        [_result(2, "Unrelated text.", rerank_score=-1.2)]
+        [_result(2, "Unrelated text.", rerank_score=-10.5)]
     )
     ner = AsyncMock(side_effect=[[], []])
     run_mock = AsyncMock(side_effect=[covered, bare])
@@ -325,7 +325,7 @@ async def test_multi_hop_partial_when_one_hop_uncovered(mock_db_session):
 async def test_multi_hop_not_stated_when_nothing_covered(mock_db_session):
     crawl_uuid = uuid.uuid4()
     bare = _retrieval(
-        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
     )
     ner = AsyncMock(return_value=[])
     run_mock = AsyncMock(return_value=bare)
@@ -420,7 +420,7 @@ async def test_multi_hop_graph_failure_does_not_fail_hop(mock_db_session):
 
 async def test_multi_hop_local_fallback_to_both(mock_db_session):
     crawl_uuid = uuid.uuid4()
-    bare = _retrieval([_result(1, "Unrelated text.", rerank_score=-0.5)])
+    bare = _retrieval([_result(1, "Unrelated text.", rerank_score=-10.5)])
     focused = _retrieval(
         [_result(2, "ZIT partners with GIZ.", rerank_score=0.7)]
     )
@@ -530,7 +530,7 @@ async def test_ask_multi_hop_flag_returns_multi_hop_shape(
 async def test_multi_hop_hop_enriched_when_uncovered(mock_db_session):
     crawl_uuid = uuid.uuid4()
     bare = _retrieval(
-        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
     )
     enriched = _retrieval(
         [_result(2, "We offer a full refund within 30 days.", rerank_score=0.8)]

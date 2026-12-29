@@ -107,6 +107,18 @@ class Settings(BaseSettings):
     EMBED_MAX_ATTEMPTS: int = 3
 
     # -----------------------------------------------------------------------
+    # Ask coverage gate (Phase 3)
+    # -----------------------------------------------------------------------
+    # The reranked top chunk covers the question when its cross-encoder
+    # score is above this threshold. Measured live 29 Dec 2026 from the
+    # golden 10 (answered, lowest top score 2.50) and 8 unanswered
+    # questions (highest top score -10.24): the value -4.0 sits near
+    # the midpoint of the gap, with about 6 points of margin on both
+    # sides. The code default is -4.0; set RERANK_RELEVANCE_THRESHOLD
+    # in the environment to overwrite it, with no code change.
+    RERANK_RELEVANCE_THRESHOLD: float = -4.0
+
+    # -----------------------------------------------------------------------
     # LLM (Groq chat completions)
     # -----------------------------------------------------------------------
     # The backend's LLM client. Added to replace the regex question
