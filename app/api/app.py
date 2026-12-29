@@ -30,6 +30,7 @@ from app.api.health_checks import (
 from app.api.maintenance import run_api_retention_cleanup
 from app.api.rate_limit import RateLimitMiddleware
 from app.api.routes import (
+    ask,
     auth,
     client_events,
     control,
@@ -509,6 +510,7 @@ def create_app() -> FastAPI:
     app.include_router(pages.router, tags=["Pages"], **protected_router_options)
     app.include_router(inspection.router, tags=["Inspection"], **protected_router_options)
     app.include_router(retrieval.router, tags=["Retrieval"], **protected_router_options)
+    app.include_router(ask.router, tags=["Ask"], **protected_router_options)
     app.include_router(
         inspection.url_rules_router,
         prefix="/api",

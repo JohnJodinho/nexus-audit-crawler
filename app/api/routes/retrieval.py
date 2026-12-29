@@ -95,15 +95,20 @@ async def _vector_ids(
     return [row[0] for row in rows]
 
 
-@router.post("/{crawl_id}/retrieve")
-async def retrieve(
-    crawl_id: str,
-    payload: RetrieveRequest,
-    db: AsyncSession = Depends(get_db),
-):
-    crawl_uuid = await _require_crawl(db, crawl_id)
-    wanted = payload.limit
-    query = payload.query
+async def run_retrieval(
+    db: AsyncSession,
+    crawl_uuid,
+    query: str,
+    limit: int,
+    use_reranker: bool,
+) -> dict[str, Any]:
+    """Run hybrid retrieval for a crawl and return the endpoint payload.
+
+    Shared by the retrieve endpoint and the ask endpoint so both rank
+    the same way. ``crawl_uuid`` must already be validated.
+    """
+    wanted = limit
+    crawl_id = str(crawl_uuid)
 
     bm25_ids = await _bm25_ids(db, crawl_uuid, query)
 
@@ -147,7 +152,7 @@ async def retrieve(
 
     reranked = False
     rerank_score: dict[int, float] = {}
-    if payload.use_reranker and ordered_ids and embedding_configured():
+    if use_reranker and ordered_ids and embedding_configured():
         try:
             client = get_embedding_client()
             scored = await client.rerank(
@@ -200,3 +205,15 @@ async def retrieve(
         "total_candidates": len(fused),
         "results": results,
     }
+
+
+@router.post("/{crawl_id}/retrieve")
+async def retrieve(
+    crawl_id: str,
+    payload: RetrieveRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    crawl_uuid = await _require_crawl(db, crawl_id)
+    return await run_retrieval(
+        db, crawl_uuid, payload.query, payload.limit, payload.use_reranker
+    )
