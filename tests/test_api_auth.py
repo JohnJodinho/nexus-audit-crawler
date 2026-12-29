@@ -50,12 +50,12 @@ def _issue_token(
     return jwt.encode(claims, secret, algorithm="HS256")
 
 
-def _request() -> Request:
+def _request(path: str = "/api/crawls") -> Request:
     return Request(
         {
             "type": "http",
             "method": "GET",
-            "path": "/api/crawls",
+            "path": path,
             "headers": [],
             "query_string": b"",
             "server": ("test", 80),
@@ -65,13 +65,13 @@ def _request() -> Request:
     )
 
 
-async def _authenticate(token: str | None):
+async def _authenticate(token: str | None, path: str = "/api/crawls"):
     credentials = (
         HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
         if token is not None
         else None
     )
-    return await auth.require_authenticated_principal(_request(), credentials)
+    return await auth.require_authenticated_principal(_request(path), credentials)
 
 
 @pytest.mark.asyncio
@@ -261,3 +261,98 @@ async def test_login_rate_limit_logs_redis_failure_and_fails_closed(
     assert "Redis-backed login rate limit failed" in caplog.text
     assert "Upstash connection refused" in caplog.text
     redis.aclose.assert_awaited_once()
+
+
+@pytest.fixture
+def configure_eval_token(monkeypatch):
+    token = "eval-test-token-with-at-least-32-characters-long"
+    monkeypatch.setattr(settings, "NEXUS_EVAL_TOKEN", token)
+    return token
+
+
+@pytest.mark.asyncio
+async def test_eval_token_accepted_on_retrieve_path(
+    configure_auth, configure_eval_token
+):
+    principal = await _authenticate(
+        configure_eval_token, path="/api/crawls/some-crawl/retrieve"
+    )
+
+    assert principal.subject == "evaluation"
+    assert principal.actor_type == "evaluation"
+
+
+@pytest.mark.asyncio
+async def test_eval_token_accepted_on_search_path(
+    configure_auth, configure_eval_token
+):
+    principal = await _authenticate(
+        configure_eval_token, path="/api/crawls/some-crawl/search"
+    )
+
+    assert principal.subject == "evaluation"
+    assert principal.actor_type == "evaluation"
+
+
+@pytest.mark.asyncio
+async def test_eval_token_rejected_on_other_paths(
+    configure_auth, configure_eval_token
+):
+    for path in ("/api/crawls", "/api/crawls/some-crawl", "/api/crawls/some-crawl/pages"):
+        with pytest.raises(HTTPException) as response:
+            await _authenticate(configure_eval_token, path=path)
+        assert response.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_eval_token_rejected_when_not_configured(configure_auth, monkeypatch):
+    monkeypatch.setattr(settings, "NEXUS_EVAL_TOKEN", "")
+
+    with pytest.raises(HTTPException) as response:
+        await _authenticate(
+            "eval-test-token-with-at-least-32-characters-long",
+            path="/api/crawls/some-crawl/retrieve",
+        )
+    assert response.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_wrong_eval_token_rejected_on_retrieve_path(
+    configure_auth, configure_eval_token
+):
+    with pytest.raises(HTTPException) as response:
+        await _authenticate(
+            "a-different-token-value-that-does-not-match",
+            path="/api/crawls/some-crawl/retrieve",
+        )
+    assert response.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_operator_jwt_still_accepted_on_retrieve_path(configure_auth):
+    username, _, _ = configure_auth
+
+    principal = await _authenticate(
+        auth.issue_access_token(username), path="/api/crawls/some-crawl/retrieve"
+    )
+
+    assert principal.subject == username
+    assert principal.actor_type == "operator"
+
+
+@pytest.mark.asyncio
+async def test_eval_token_does_not_weaken_operator_login(
+    configure_auth, configure_eval_token
+):
+    username, _, _ = configure_auth
+
+    principal = await _authenticate(
+        auth.issue_access_token(username), path="/api/crawls/some-crawl"
+    )
+
+    assert principal.subject == username
+    assert principal.actor_type == "operator"
+
+    with pytest.raises(HTTPException) as response:
+        await _authenticate("not-a-jwt", path="/api/crawls/some-crawl")
+    assert response.value.status_code == 401
