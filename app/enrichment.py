@@ -8,7 +8,8 @@ answer.
 
 The gate is the same fixed coverage check as the ask endpoint: a
 reranked top chunk covers the question when its cross-encoder score
-is above zero; in BM25-only mode any returned chunk counts. The
+is above the threshold (RERANK_RELEVANCE_THRESHOLD, code default
+-4.0); in BM25-only mode any returned chunk counts. The
 enrichment runs only when the first pass did not cover, at most once
 per (sub-)question. There is no loop and no second rewrite.
 
@@ -31,12 +32,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes.retrieval import run_retrieval
 from app.ask_core import _covers
+from app.config import settings
 from app.llm_client import LLMClient, LLMError, get_llm_client
 
 log = logging.getLogger("audit_crawler.enrichment")
 
-# The rewrite is a short search query, so it needs few tokens.
-ENRICHMENT_MAX_TOKENS = 128
+# The rewrite token budget is ENRICHMENT_MAX_TOKENS in the settings,
+# code default 512. The rewrite is a short search query, so it needs
+# few tokens for the output. But the model is gpt-oss-20b, a reasoning
+# model, and its reasoning tokens count toward max_tokens. At 128 the
+# rewrite returned an empty message live four times in a row on 29 Dec
+# 2026, while the decomposition call at 256 worked. The budget is 512,
+# double the decomposition budget, so the model has ample room to
+# reason and still produce the rewritten query.
 
 # A rewritten query longer than this is not a short search query,
 # so it is treated as unusable and no enrichment runs.
@@ -110,7 +118,7 @@ async def rewrite_question(
                 {"role": "user", "content": question},
             ],
             temperature=0.0,
-            max_tokens=ENRICHMENT_MAX_TOKENS,
+            max_tokens=settings.ENRICHMENT_MAX_TOKENS,
         )
     except LLMError as exc:
         log.warning("[ENRICHMENT] LLM rewrite failed, no enrichment: %s", exc)

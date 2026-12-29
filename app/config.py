@@ -141,6 +141,18 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "openai/gpt-oss-20b"
     GROQ_FALLBACK_MODEL: str = "qwen/qwen3.8-27b"
 
+    # The token budget for the enrichment rewrite (Stage 5). The
+    # rewrite is a short search query, so it needs few tokens for the
+    # output. But the model is gpt-oss-20b, a reasoning model, and its
+    # reasoning tokens count toward max_tokens. At 128 the rewrite
+    # returned an empty message live four times in a row on 29 Dec
+    # 2026, while the decomposition call at 256 worked. The budget is
+    # 512, double the decomposition budget, so the model has ample
+    # room to reason and still produce the rewritten query. The code
+    # default is 512; set ENRICHMENT_MAX_TOKENS in the environment
+    # to overwrite it, with no code change.
+    ENRICHMENT_MAX_TOKENS: int = 512
+
     # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
     # -----------------------------------------------------------------------
