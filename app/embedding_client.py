@@ -271,3 +271,65 @@ def get_embedding_client(
 ) -> EmbeddingClient:
     """Build a client from settings (URL and key from the environment)."""
     return EmbeddingClient(http_client=http_client)
+
+
+# ---------------------------------------------------------------------------
+# Per-chunk embedding fallback (shared by the backfill and the embed worker)
+# ---------------------------------------------------------------------------
+
+#: Character lengths to retry an over-long chunk from, longest first.
+#: The service limit is 2048 chars / 512 tokens, but a chunk at the
+#: chunker's 512-token estimate can still be over the service's own
+#: token count, so truncation has to go well under the char limit.
+EMBED_TRUNCATION_LIMITS = (1600, 1200, 800)
+
+
+async def embed_one_chunk_with_fallback(
+    embed_client: EmbeddingClient,
+    text: str,
+    call_embed=None,
+) -> list[float] | None:
+    """Embed one chunk, truncating only when the service says too long.
+
+    ``call_embed`` is the function used for each service request; it
+    defaults to the client's ``embed_documents``. The embed worker
+    passes a budgeted wrapper so every request (including every
+    fallback request) takes a token from the global rate bucket first.
+
+    Returns None when every truncation is still rejected; other errors
+    (auth, service down) are raised, never silently swallowed.
+    """
+    call = call_embed or embed_client.embed_documents
+    try:
+        return (await call([text]))[0]
+    except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
+        if "too_many_tokens" not in str(exc):
+            raise
+    for limit in EMBED_TRUNCATION_LIMITS:
+        try:
+            return (await call([text[:limit]]))[0]
+        except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
+            if "too_many_tokens" not in str(exc):
+                raise
+    return None
+
+
+async def embed_chunks_with_fallback(
+    embed_client: EmbeddingClient,
+    chunks,
+    call_embed=None,
+) -> list[list[float] | None]:
+    """Embed a page's chunks one at a time.
+
+    The page-level call fails as a whole when one chunk is too long,
+    so a single over-long chunk must not lose the page's other chunks.
+    Only the embedded text is truncated; the stored chunk text is
+    unchanged. A chunk that stays too long after every truncation is
+    returned as None and stays unembedded, never fatal to its page.
+    """
+    vectors: list[list[float] | None] = []
+    for chunk in chunks:
+        vectors.append(
+            await embed_one_chunk_with_fallback(embed_client, chunk.text, call_embed)
+        )
+    return vectors

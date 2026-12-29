@@ -88,6 +88,17 @@ class Settings(BaseSettings):
     EMBEDDING_API_KEY: str = ""
 
     # -----------------------------------------------------------------------
+    # Automatic embedding after persist (auto-embed step)
+    # -----------------------------------------------------------------------
+    # The embed worker takes one token per embedding-service request from
+    # a global Redis bucket (embed:rate:minute), capped below the service
+    # 60 requests a minute limit so live retrieval keeps headroom.
+    EMBED_RATE_LIMIT_PER_MINUTE: int = 45
+    # Transient embed failures are retried in stream this many times
+    # (with backoff) before the job moves to the embed dead letter stream.
+    EMBED_MAX_ATTEMPTS: int = 3
+
+    # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
     # -----------------------------------------------------------------------
     SCREENSHOT_ENABLED: bool = False

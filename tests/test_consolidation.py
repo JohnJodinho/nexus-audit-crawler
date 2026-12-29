@@ -28,6 +28,11 @@ async def test_consolidate_crawl_full_rollup():
     mock_dropped_res = MagicMock()
     mock_dropped_res.scalar_one.return_value = 1
 
+    # Auto-embed step: pages with unembedded chunks at the current
+    # chunker version, reported next to pages_processed.
+    mock_unembedded_res = MagicMock()
+    mock_unembedded_res.scalar_one.return_value = 0
+
     # N5: inventory accounting aggregated by inventory_counts().
     mock_inventory_res = MagicMock()
     mock_inventory_res.all.return_value = [
@@ -91,6 +96,7 @@ async def test_consolidate_crawl_full_rollup():
         mock_pages_res,      # func.count(Page.id)
         mock_failed_res,     # func.count(DeadLetterTask.id)
         mock_dropped_res,    # func.count(DroppedTelemetry.id)
+        mock_unembedded_res, # pages with unembedded chunks
         mock_inventory_res,  # inventory_counts() aggregate (N5)
         mock_contacts_res,   # contacts group_by
         mock_pages_data_res, # pages metadata

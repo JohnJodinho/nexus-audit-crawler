@@ -297,9 +297,12 @@ async def create_crawl(
         pattern_config=cfg,
     )
 
-    # 6. Immediately attach persistence consumer on Render to listen for results
-    from app.api.app import spawn_persistence_consumer_for_crawl
+    # 6. Immediately attach persistence and embedding consumers on
+    # Render to listen for results, so the first pages do not wait for
+    # the manager 8 second discovery loop.
+    from app.api.app import spawn_embed_consumer_for_crawl, spawn_persistence_consumer_for_crawl
     spawn_persistence_consumer_for_crawl(crawl_id_str)
+    spawn_embed_consumer_for_crawl(crawl_id_str)
 
     # 7. Automatically dispatch ephemeral crawler workers to GitHub Actions
     dispatched = await dispatch_github_crawler(

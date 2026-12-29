@@ -48,6 +48,7 @@ from app.api.routes import (
 from app.api.schemas import ErrorDetail, ErrorResponse
 from app.config import settings
 from app.db.engine import close_engine
+from app.embed_worker import run_embed_worker_for_crawl
 from app.models.schema import Crawl, init_db
 from app.orchestrator import janitor_loop
 from app.persistence_worker import run_persistence_worker_for_crawl
@@ -59,6 +60,9 @@ log = logging.getLogger("audit_crawler.api")
 
 # Active persistence consumer tasks registry: crawl_id -> asyncio.Task
 _active_persistence_tasks: Dict[str, asyncio.Task] = {}
+
+# Active embedding consumer tasks registry: crawl_id -> asyncio.Task
+_active_embed_tasks: Dict[str, asyncio.Task] = {}
 
 # Active PEL janitor tasks registry: crawl_id -> asyncio.Task
 _janitor_tasks: Dict[str, asyncio.Task] = {}
@@ -100,6 +104,63 @@ def spawn_persistence_consumer_for_crawl(crawl_id: str) -> None:
         log.info("[PERSIST_MANAGER] Attaching persistence consumer for crawl: %s", crawl_id)
         task = asyncio.create_task(run_persistence_worker_for_crawl(crawl_id, auto_exit_on_drain=True))
         _active_persistence_tasks[crawl_id] = task
+
+
+def spawn_embed_consumer_for_crawl(crawl_id: str) -> None:
+    """Register and start a background embedding consumer for a specific crawl_id."""
+    existing_task = _active_embed_tasks.get(crawl_id)
+    if existing_task is None or existing_task.done():
+        log.info("[EMBED_MANAGER] Attaching embedding consumer for crawl: %s", crawl_id)
+        task = asyncio.create_task(run_embed_worker_for_crawl(crawl_id, auto_exit_on_drain=True))
+        _active_embed_tasks[crawl_id] = task
+
+
+async def run_multitenant_embed_manager():
+    """
+    Background manager dynamically attaching embedding consumers to all active crawl streams.
+    Discovers active crawls from Postgres and active Redis embed streams.
+    Modelled on ``run_multitenant_persistence_manager``.
+    """
+    log.info("[EMBED_MANAGER] Starting multi-tenant embedding manager...")
+    redis = create_redis_pool()
+
+    try:
+        while True:
+            try:
+                # 1. Discover all non-terminal crawls from Postgres
+                async with get_db_session() as session:
+                    stmt = select(Crawl).where(Crawl.status.in_(["queued", "running", "paused"]))
+                    res = await session.execute(stmt)
+                    active_crawls = res.scalars().all()
+                    for c in active_crawls:
+                        cid = (c.config or {}).get("crawl_id") or str(c.id)
+                        spawn_embed_consumer_for_crawl(cid)
+
+                # 2. Also check Redis for any active embed_tasks streams
+                async for key in redis.scan_iter("crawl:*:stream:embed_tasks"):
+                    key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                    parts = key_str.split(":")
+                    if len(parts) >= 4:
+                        cid = parts[1]
+                        spawn_embed_consumer_for_crawl(cid)
+
+                # 3. Prune finished tasks
+                done_cids = [cid for cid, t in _active_embed_tasks.items() if t.done()]
+                for cid in done_cids:
+                    _active_embed_tasks.pop(cid, None)
+
+            except Exception as loop_err:
+                log.debug("[EMBED_MANAGER] Discovery loop error: %s", loop_err)
+
+            await asyncio.sleep(8.0)
+
+    except asyncio.CancelledError:
+        log.info("[EMBED_MANAGER] Manager received cancel signal.")
+        for task in _active_embed_tasks.values():
+            if not task.done():
+                task.cancel()
+    finally:
+        await redis.aclose()
 
 
 async def run_multitenant_persistence_manager():
@@ -235,14 +296,16 @@ async def lifespan(app: FastAPI):
     #    while silently dropping work (Phase 1 L1/L10).
     await ensure_core_dependencies()
 
-    # 3. Start multi-tenant persistence manager and PEL janitor
+    # 3. Start multi-tenant persistence manager, embedding manager and PEL janitor
     manager_task: asyncio.Task | None = None
+    embed_manager_task: asyncio.Task | None = None
     janitor_task: asyncio.Task | None = None
     retention_task = asyncio.create_task(run_api_retention_cleanup())
     should_run_worker = _embedded_worker_enabled()
 
     if should_run_worker:
         manager_task = asyncio.create_task(run_multitenant_persistence_manager())
+        embed_manager_task = asyncio.create_task(run_multitenant_embed_manager())
         janitor_task = asyncio.create_task(run_multitenant_janitor_manager())
 
     yield
@@ -252,6 +315,13 @@ async def lifespan(app: FastAPI):
         manager_task.cancel()
         try:
             await asyncio.wait_for(manager_task, timeout=5.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
+    if embed_manager_task and not embed_manager_task.done():
+        embed_manager_task.cancel()
+        try:
+            await asyncio.wait_for(embed_manager_task, timeout=5.0)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
@@ -270,6 +340,10 @@ async def lifespan(app: FastAPI):
             pass
 
     for task in _active_persistence_tasks.values():
+        if not task.done():
+            task.cancel()
+
+    for task in _active_embed_tasks.values():
         if not task.done():
             task.cancel()
 

@@ -389,6 +389,7 @@ async def test_consolidation_finalises_pages_discovered(fake_redis):
             _result(scalar_one=6),  # pages processed
             _result(scalar_one=1),  # pages failed
             _result(scalar_one=2),  # telemetry dropped
+            _result(scalar_one=0),  # pages with unembedded chunks
             _inventory_result([("processed", None, 6)]),  # inventory (N5)
             _result(all=[]),  # contacts rollup
             _result(all=[]),  # pages data

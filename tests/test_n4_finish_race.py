@@ -598,6 +598,7 @@ async def test_consolidate_crawl_never_lowers_pages_processed():
             _result(scalar_one=1),  # §1 Page-row count: 1 row
             _result(scalar_one=0),  # failed
             _result(scalar_one=0),  # dropped telemetry
+            _result(scalar_one=0),  # pages with unembedded chunks
             _inventory_result([("processed", None, 1)]),  # inventory (N5)
             _result(all=[]),  # contacts rollup
             _result(all=[]),  # pages data

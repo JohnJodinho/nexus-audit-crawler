@@ -61,6 +61,21 @@ def dlq_key(crawl_id: str) -> str:
     return f"crawl:{crawl_id}:stream:dlq"
 
 
+def embed_tasks_key(crawl_id: str) -> str:
+    """Redis stream key for automatic embedding jobs (auto-embed step)."""
+    return f"crawl:{crawl_id}:stream:embed_tasks"
+
+
+def embed_dlq_key(crawl_id: str) -> str:
+    """Redis stream key for embedding jobs that exhausted retries."""
+    return f"crawl:{crawl_id}:stream:embed_dlq"
+
+
+def embed_rate_key() -> str:
+    """Global Redis key for the embed token bucket (one key, all crawls)."""
+    return "embed:rate:minute"
+
+
 def visited_key(crawl_id: str) -> str:
     """Redis set key tracking successfully processed URL fingerprints."""
     return f"crawl:{crawl_id}:set:visited_fingerprints"
@@ -130,6 +145,27 @@ end
 return new
 """
 
+#: Atomically take one token from the global embed rate bucket.
+#: KEYS[1] = embed_rate_key, ARGV[1] = per-minute limit
+#: Returns 1 when a token was granted, 0 when the minute is exhausted.
+#: A fixed 60 second window starts at the first request of the window
+#: (the EXPIRE is set only when the counter is created), so the bucket
+#: refills at most once a minute and the service 60 requests a minute
+#: limit is never burst past.
+_LUA_EMBED_TOKEN = """
+local key   = KEYS[1]
+local limit = tonumber(ARGV[1])
+local new   = redis.call('INCR', key)
+if new == 1 then
+    redis.call('EXPIRE', key, 60)
+end
+if new > limit then
+    redis.call('DECR', key)
+    return 0
+end
+return 1
+"""
+
 #: Atomically acquire one domain concurrency slot.
 #: KEYS[1] = domain_throttle_key, ARGV[1] = max_slots, ARGV[2] = ttl_seconds
 #: Returns 1 if acquired, 0 if at capacity.
@@ -188,6 +224,11 @@ def persist_consumer_group_name(crawl_id: str) -> str:
     return f"audit_persist:{crawl_id}"
 
 
+def embed_consumer_group_name(crawl_id: str) -> str:
+    """Consumer group name for the automatic embedding consumer."""
+    return f"audit_embed:{crawl_id}"
+
+
 async def ensure_consumer_group(redis: aioredis.Redis, crawl_id: str) -> None:
     """
     Idempotently create the worker consumer group for a crawl.
@@ -235,6 +276,28 @@ async def ensure_persist_consumer_groups(redis: aioredis.Redis, crawl_id: str) -
                 pass
             else:
                 raise
+
+
+async def ensure_embed_consumer_group(redis: aioredis.Redis, crawl_id: str) -> None:
+    """
+    Idempotently create the automatic embedding consumer group.
+
+    The group starts at id "0" so a consumer that starts after jobs
+    were enqueued still sees them. The ``BUSYGROUP`` error is
+    swallowed, safe to call at every worker startup.
+    """
+    try:
+        await redis.xgroup_create(
+            name=embed_tasks_key(crawl_id),
+            groupname=embed_consumer_group_name(crawl_id),
+            id="0",
+            mkstream=True,
+        )
+    except aioredis.ResponseError as exc:
+        if "BUSYGROUP" in str(exc):
+            pass
+        else:
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -348,3 +411,43 @@ async def reserve_page_ticket(
         global_max_pages,
     )
     return int(result)
+
+
+async def acquire_embed_token(
+    redis: aioredis.Redis,
+    limit: int,
+) -> bool:
+    """
+    Atomically take one token from the global embed rate bucket.
+
+    One token per embedding-service request, including every per-chunk
+    fallback request, so the per-chunk burst that killed backfill run
+    #12 cannot happen again. The bucket is global (one key for the
+    whole system) because several crawls mean several consumers sharing
+    one service key. Live retrieval does not take tokens.
+
+    Parameters
+    ----------
+    redis:
+        An active async Redis client.
+    limit:
+        Requests allowed per minute (EMBED_RATE_LIMIT_PER_MINUTE, 45
+        by default, leaving 15 a minute of headroom under the service
+        60 requests a minute limit).
+
+    Returns
+    -------
+    bool
+        ``True`` when a token was granted; ``False`` when the current
+        minute is exhausted and the caller must wait or retry later.
+    """
+    if limit <= 0:
+        return True
+
+    result: int = await redis.eval(
+        _LUA_EMBED_TOKEN,
+        1,
+        embed_rate_key(),
+        limit,
+    )
+    return bool(result)

@@ -19,6 +19,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.event_log import append_crawl_event
+from app.chunking import CHUNKER_VERSION
 from app.crawl_progress import live_pages_discovered
 from app.inventory import inventory_counts
 from app.models.schema import (
@@ -26,6 +27,7 @@ from app.models.schema import (
     DeadLetterTask,
     DroppedTelemetry,
     Page,
+    PageChunk,
     PageContact,
     PageLink,
 )
@@ -79,6 +81,18 @@ async def consolidate_crawl(
         select(func.count(DroppedTelemetry.id)).where(DroppedTelemetry.crawl_id == crawl_uuid)
     )
     telemetry_dropped = dropped_res.scalar_one() or 0
+
+    # Auto-embed step: pages still awaiting vectors. A crawl counts as
+    # finished before its embeddings land, so the finished report shows
+    # this count instead of waiting for it to reach zero.
+    unembedded_res = await session.execute(
+        select(func.count(func.distinct(PageChunk.page_id))).where(
+            PageChunk.crawl_id == crawl_uuid,
+            PageChunk.chunker_version == CHUNKER_VERSION,
+            PageChunk.embedding.is_(None),
+        )
+    )
+    pages_with_unembedded_chunks = unembedded_res.scalar_one() or 0
 
     # Inventory accounting (N5): excluded URLs by reason, and URLs still
     # queued. Consolidation runs only once the drain gate holds, so the
@@ -191,6 +205,7 @@ async def consolidate_crawl(
         "pages_discovered": pages_discovered,
         "pages_processed": pages_processed,
         "pages_failed": pages_failed,
+        "pages_with_unembedded_chunks": pages_with_unembedded_chunks,
         "pages_excluded": counts["excluded"],
         "excluded_by_reason": counts["excluded_by_reason"],
         "pages_queued": counts["queued"],

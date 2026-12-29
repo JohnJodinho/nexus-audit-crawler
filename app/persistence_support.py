@@ -27,11 +27,13 @@ from app.models.schema import (
 from app.redis_client import (
     consumer_group_name,
     dlq_key,
+    embed_tasks_key,
     persist_consumer_group_name,
     results_key,
     tasks_key,
     telemetry_key,
 )
+from app.utils.utilities import canonicalize_url
 
 log = logging.getLogger("audit_crawler.persist")
 
@@ -395,6 +397,7 @@ async def persist_stream_batch(
 ) -> None:
     """Commit a batch before acknowledging its Redis messages."""
     acknowledgements: list[str] = []
+    persisted: list[tuple[str, dict[str, Any]]] = []
     async with session_factory() as session:
         async with session.begin():
             for message_id, payload in messages:
@@ -414,6 +417,7 @@ async def persist_stream_batch(
                         redis=redis,
                     )
                     acknowledgements.append(message_id)
+                    persisted.append((message_id, payload))
                 except Exception as msg_exc:
                     log.error(
                         "[PERSIST] Error processing msg %s from %s: %s",
@@ -439,6 +443,36 @@ async def persist_stream_batch(
                         },
                     )
                     raise
+
+    # Auto-embed step: after the batch commits and before the messages
+    # are XACKed, enqueue one embed job per persisted page, but only
+    # for batches read from the results stream. The job carries the
+    # canonical URL, which is enough: the consumer resolves the page at
+    # consume time, so a re-crawl job always embeds the newest chunks.
+    # Never enqueue inside the persist transaction: a job for a page
+    # whose commit then fails would point at chunks that do not exist.
+    # An XADD failure is logged and carried on; the scheduled backfill
+    # safety net catches the page later.
+    if stream_name == result_stream:
+        for message_id, payload in persisted:
+            raw_url = payload.get("url") if isinstance(payload, dict) else None
+            if not raw_url:
+                continue
+            try:
+                await redis.xadd(
+                    embed_tasks_key(crawl_id),
+                    {
+                        "crawl_id": crawl_id,
+                        "canonical_url": canonicalize_url(str(raw_url)),
+                        "attempts": "0",
+                    },
+                )
+            except Exception as enqueue_exc:
+                log.error(
+                    "[PERSIST] Embed enqueue failed for %s: %s",
+                    raw_url,
+                    enqueue_exc,
+                )
 
     for message_id in acknowledgements:
         try:
