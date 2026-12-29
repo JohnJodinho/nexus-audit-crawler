@@ -12,13 +12,13 @@ from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.api.auth import (
-    ACCESS_TOKEN_TTL_SECONDS,
     AuthConfigurationError,
     ensure_auth_configured,
     issue_access_token,
     verify_operator_credentials,
 )
 from app.api.auth_rate_limit import enforce_login_rate_limit
+from app.config import settings
 from app.observability import burst_allowed, emit_event
 
 log = logging.getLogger("audit_crawler.api.auth")
@@ -34,11 +34,18 @@ class LoginRequest(BaseModel):
 
 
 class LoginResponse(BaseModel):
-    """48-hour bearer token returned after successful login."""
+    """Bearer token returned after successful login.
+
+    Its lifetime follows ACCESS_TOKEN_TTL_SECONDS (env var, default
+    1 hour). The login handler sets expires_in from settings, so the
+    value in the response always matches the issued token.
+    """
 
     access_token: str
     token_type: Literal["bearer"] = "bearer"
-    expires_in: int = ACCESS_TOKEN_TTL_SECONDS
+    # Schema default is the config default (3600 s / 1 hour). The live
+    # value is set explicitly by the login handler.
+    expires_in: int = 3600
 
 
 def _authentication_unavailable(exc: AuthConfigurationError) -> HTTPException:
@@ -110,7 +117,10 @@ async def login(
         outcome = "ok"
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
-        return LoginResponse(access_token=issue_access_token(subject))
+        return LoginResponse(
+            access_token=issue_access_token(subject),
+            expires_in=settings.ACCESS_TOKEN_TTL_SECONDS,
+        )
     except AuthConfigurationError as exc:
         raise _authentication_unavailable(exc) from exc
     finally:

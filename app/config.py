@@ -59,6 +59,14 @@ class Settings(BaseSettings):
     API_OPERATOR_USERNAME: str = ""
     API_OPERATOR_PASSWORD_HASH: str = ""
     API_TOKEN_SECRET: str = ""
+    # Operator token lifetime in seconds. Read from the environment so
+    # the value can change without a code change. Default 3600 (1 hour).
+    # 48 hours (172800) is used during testing for ease of testing,
+    # decided 29 Dec 2026; at deploy time set it back to 3600 (or
+    # remove it) to revert to 1 hour, with no code change. The separate
+    # NEXUS_EVAL_TOKEN stays as the machine-to-machine credential for
+    # the golden-question runs.
+    ACCESS_TOKEN_TTL_SECONDS: int = 3600
     # Long-lived evaluation token for the golden-question runs.
     # Accepted only as a bearer token on the retrieve and search
     # endpoints (see app/api/auth.py). Valid for 48 hours from
