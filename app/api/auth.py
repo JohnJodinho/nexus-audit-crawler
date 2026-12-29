@@ -1,4 +1,4 @@
-"""First-party password verification and 48-hour API token validation."""
+"""First-party password verification and API token validation."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ log = logging.getLogger("audit_crawler.api.auth")
 _TOKEN_ALGORITHM = "HS256"
 _TOKEN_ISSUER = "nexus-audit-crawler-api"
 _TOKEN_AUDIENCE = "nexus-management-console"
-# Operator tokens last 48 hours, app wide, for every route behind
-# require_authenticated_principal. Decided by John 29 Dec 2026:
-# auth for guarded API endpoints uses a 48-hour token, not just for
-# testing and validation. The separate NEXUS_EVAL_TOKEN stays as the
-# machine-to-machine credential for the golden-question runs.
-ACCESS_TOKEN_TTL_SECONDS = 172800
+# Operator token lifetime comes from ACCESS_TOKEN_TTL_SECONDS in
+# app/config.py (env var, default 3600 s / 1 hour). During testing it
+# is 172800 s (48 hours), decided by John 29 Dec 2026; at deploy time
+# the env var changes back to 3600, with no code change. It applies
+# to every route behind require_authenticated_principal. The separate
+# NEXUS_EVAL_TOKEN stays as the machine-to-machine credential for the
+# golden-question runs.
 # The long-lived evaluation token is accepted only on these three
 # read-only query endpoints. Every other authenticated route still
 # requires a FastAPI-issued JWT operator token.
@@ -139,7 +140,11 @@ def verify_operator_credentials(username: str, password: str) -> str | None:
 
 
 def issue_access_token(subject: str) -> str:
-    """Sign a 48-hour access token for the configured operator."""
+    """Sign an access token for the configured operator.
+
+    Its lifetime follows ACCESS_TOKEN_TTL_SECONDS from the environment
+    (default 3600 s / 1 hour; 172800 s / 48 hours during testing).
+    """
     _, _, token_secret = _configured_credentials()
     now = datetime.datetime.now(datetime.UTC)
     return jwt.encode(
@@ -148,7 +153,7 @@ def issue_access_token(subject: str) -> str:
             "aud": _TOKEN_AUDIENCE,
             "sub": subject,
             "iat": now,
-            "exp": now + datetime.timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            "exp": now + datetime.timedelta(seconds=settings.ACCESS_TOKEN_TTL_SECONDS),
         },
         token_secret,
         algorithm=_TOKEN_ALGORITHM,

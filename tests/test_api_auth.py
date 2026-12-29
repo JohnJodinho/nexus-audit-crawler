@@ -15,7 +15,7 @@ from redis.exceptions import RedisError
 import app.api.auth as auth
 import app.api.auth_rate_limit as auth_rate_limit
 from app.api.app import create_app
-from app.config import settings
+from app.config import Settings, settings
 
 
 @pytest.fixture
@@ -125,12 +125,26 @@ async def test_auth_fails_closed_when_server_configuration_is_missing(monkeypatc
     assert response.value.status_code == 503
 
 
+def test_default_token_ttl_is_one_hour(monkeypatch):
+    # ACCESS_TOKEN_TTL_SECONDS is an env var with a 3600 s (1 hour)
+    # default. With no env var set, a fresh Settings instance must
+    # report 3600. At deploy time the env var is removed (or set to
+    # 3600) to revert to 1 hour, with no code change.
+    monkeypatch.delenv("ACCESS_TOKEN_TTL_SECONDS", raising=False)
+    assert Settings().ACCESS_TOKEN_TTL_SECONDS == 3600
+
+
 @pytest.mark.asyncio
 async def test_login_returns_48_hour_token_for_valid_credentials(
     configure_auth,
     monkeypatch,
 ):
     username, password, secret = configure_auth
+    # The TTL comes from settings.ACCESS_TOKEN_TTL_SECONDS (env var,
+    # default 3600). Here it is configured to 172800 s (48 hours, the
+    # testing value decided 29 Dec 2026) and the login response must
+    # report the configured value.
+    monkeypatch.setattr(settings, "ACCESS_TOKEN_TTL_SECONDS", 172800)
     monkeypatch.setattr(
         "app.api.routes.auth.enforce_login_rate_limit",
         AsyncMock(return_value=None),
@@ -147,8 +161,6 @@ async def test_login_returns_48_hour_token_for_valid_credentials(
     assert response.status_code == 200
     result = response.json()
     assert result["token_type"] == "bearer"
-    # Canonical token lifetime is 172800 s (48 hours, app wide, decided
-    # 29 Dec 2026). The old 3600 s value was the 1-hour operator token.
     assert result["expires_in"] == 172800
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["pragma"] == "no-cache"
@@ -157,8 +169,44 @@ async def test_login_returns_48_hour_token_for_valid_credentials(
 
 
 @pytest.mark.asyncio
-async def test_issued_token_expires_48_hours_after_issue(configure_auth):
+async def test_login_returns_one_hour_token_by_default(
+    configure_auth,
+    monkeypatch,
+):
+    username, password, secret = configure_auth
+    # With the TTL at its 3600 s default, login reports 3600 and the
+    # issued token carries a 1-hour lifetime.
+    monkeypatch.setattr(settings, "ACCESS_TOKEN_TTL_SECONDS", 3600)
+    monkeypatch.setattr(
+        "app.api.routes.auth.enforce_login_rate_limit",
+        AsyncMock(return_value=None),
+    )
+    app = create_app()
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/api/auth/login",
+            json={"username": username, "password": password},
+        )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["expires_in"] == 3600
+    claims = jwt.decode(
+        result["access_token"],
+        secret,
+        algorithms=["HS256"],
+        audience=auth._TOKEN_AUDIENCE,
+        issuer=auth._TOKEN_ISSUER,
+    )
+    assert claims["exp"] - claims["iat"] == 3600
+
+
+@pytest.mark.asyncio
+async def test_issued_token_expires_48_hours_after_issue(configure_auth, monkeypatch):
     username, _, secret = configure_auth
+    monkeypatch.setattr(settings, "ACCESS_TOKEN_TTL_SECONDS", 172800)
     token = auth.issue_access_token(username)
     claims = jwt.decode(
         token,

@@ -230,7 +230,7 @@ crawl size but with wide variance at the same size (69 pages: 30.1 vs 44.9 s;
 | **Upstash Redis** — Nexus DB `e496e35c-731e-44b9-b766-1f16a7126d78` | Queue, coordination, live events | Task/results/telemetry/DLQ streams; discovery + visited sets; budget counter; processing locks; domain throttles; `workers_done` flag; dedup seed lock; rate-limit counters; SSE pub/sub channels `crawl:{id}:events` / `crawl:all:events` | It is **not** durable state. Anything only in Redis (a flag, a stream message) is lost if the instance is replaced. The backend and the worker **must** point at the same instance — see §2.1. |
 | **Supabase Postgres** — project `ohpqgwgeejjltwjshamm`, eu-west-1, `ACTIVE_HEALTHY` | Durable state | All tables in §5; event log (`crawl_api_events`); audit (`api_action_audit`); DLQ rows; idempotency markers; retention cleanup (30-day events, 365-day audit) | It is not a live-event transport: Postgres NOTIFY/LISTEN does **not** reach listeners behind Supabase's transaction pooler — SSE wakeups go through Redis pub/sub (N2). `DATABASE_LISTEN_URL` exists for a direct/session-mode connection if LISTEN is ever needed. |
 | **Appwrite Storage** — bucket `nexus-audit-7637-ncx90` | Blob store | Page markdown (`md_…`), HTML (`html_…`), export archives (`exp_…`); screenshots (`shot_…`, 0 files live) and XHR/hydration payloads (`xhr_`/`hyd_`, 0 files live) by prefix | The frontend touches Appwrite **zero** times — all storage goes through the backend `AppwriteStorageClient`. The backend never lists the bucket in normal operation. |
-| **Vercel console** — `console.jouledynamics.me` (project `prj_5g45gRauv5OqZgsCyMoJCat3C2x4`), production READY 19:41:24 WAT 20 Dec 2026 | Operator UI (React 19 + Vite, SPA) | Login (memory-only token), crawl list/detail, pages, findings, graph, inspection (paths/contacts/search/statistics/failures/artifacts), operations (telemetry/DLQ), exports, URL-rules preview; SSE live updates with reconnect + polling fallback; health banner on all pages including `/login` | It stores **no** crawl data and no credentials. It holds the token in memory only (`auth.tsx` `useState`): any reload forces re-login, and expiry (172800 s, 48 hours, app wide since 29 Dec 2026) signs the operator out with "Session expired — please sign in again" (Phase 2, P2-6). There is no refresh endpoint. |
+| **Vercel console** — `console.jouledynamics.me` (project `prj_5g45gRauv5OqZgsCyMoJCat3C2x4`), production READY 19:41:24 WAT 20 Dec 2026 | Operator UI (React 19 + Vite, SPA) | Login (memory-only token), crawl list/detail, pages, findings, graph, inspection (paths/contacts/search/statistics/failures/artifacts), operations (telemetry/DLQ), exports, URL-rules preview; SSE live updates with reconnect + polling fallback; health banner on all pages including `/login` | It stores **no** crawl data and no credentials. It holds the token in memory only (`auth.tsx` `useState`): any reload forces re-login, and expiry (from `ACCESS_TOKEN_TTL_SECONDS`, an env var defaulting to 3600 s / 1 hour; 172800 s / 48 hours during testing) signs the operator out with "Session expired — please sign in again" (Phase 2, P2-6). There is no refresh endpoint. |
 
 ### 2.1 The R-0 lesson (the one rule that must never be broken again)
 
@@ -303,10 +303,12 @@ authoritative and do not quote a single path total from this document.
 ### 3.1 Auth
 
 - `POST /api/auth/login` — username + password (operator credentials).
-  Response carries a Bearer token and `expires_in: 172800` (172800 s / 48 hours,
-  app wide since 29 Dec 2026; code `auth.py:26`, OpenAPI default 172800. The 3600 s / 1 hour
-  figure was the earlier operator token lifetime, and the 900 s / 15 min figure in
-  every pre-Phase-2 doc was wrong, P1-5). Passwords are verified against a
+  Response carries a Bearer token and `expires_in`, which follows
+  `ACCESS_TOKEN_TTL_SECONDS` (env var, default 3600 s / 1 hour;
+  172800 s / 48 hours during testing, decided 29 Dec 2026; at deploy
+  time change the env var to 3600, or remove it, to revert to 1 hour,
+  with no code change). The 900 s / 15 min figure in every pre-Phase-2
+  doc was wrong, P1-5. Passwords are verified against a
   scrypt hash (`API_OPERATOR_PASSWORD_HASH`); scrypt itself measures
   ~0.067 s locally, so it does **not** explain the single observed 9.783 s
   wrong-password login (L3, Phase 1) — live candidates are the login
@@ -338,7 +340,7 @@ Prefix `/api/crawls` unless noted. All crawl routes require auth.
 
 | Method & path | Purpose |
 |---|---|
-| `POST /api/auth/login` | Operator login → token, `expires_in` 172800 |
+| `POST /api/auth/login` | Operator login → token, `expires_in` follows `ACCESS_TOKEN_TTL_SECONDS` (default 3600; 172800 during testing) |
 | `GET /`, `GET /health` | Liveness + per-dependency status (always 200; §2.2) |
 | `GET /ready` | Readiness gate (200 / 503) |
 | `POST /api/crawls` | Create crawl. New → 201; duplicate active crawl for same domain → **200** with `is_duplicate: true` (Phase 2, P2-1; pre-Phase-2 it was 201) |
@@ -903,7 +905,7 @@ otherwise.
   Upstash Nexus DB `e496e35c-…` ·
   Appwrite bucket `nexus-audit-7637-ncx90`.
 - **Terminal crawl status:** `finished` (never `completed` for crawls).
-- **Token:** 172800 s (48 hours, app wide), memory-only, no refresh.
+- **Token:** lifetime from `ACCESS_TOKEN_TTL_SECONDS` (default 3600 s / 1 hour; 172800 s / 48 hours during testing), memory-only, no refresh.
 - **Rate limits:** 600 req/60 s per IP (`/api`); login 10/min fail-closed.
 - **Measured:** 6-page crawl 121–178 s (mean 154 s); steady state 7–11
   pages/min (3 workers); `/health` p50 0.58 s; Render CPU ~1.2%, RAM
