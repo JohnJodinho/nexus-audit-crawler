@@ -112,9 +112,9 @@ def _ner_mock(entities):
 
 def _patch_ner(entities):
     return (
-        patch("app.api.routes.ask.embedding_configured", return_value=True),
+        patch("app.ask_core.embedding_configured", return_value=True),
         patch(
-            "app.api.routes.ask.get_embedding_client",
+            "app.ask_core.get_embedding_client",
             return_value=_ner_mock(entities),
         ),
     )
@@ -276,9 +276,9 @@ async def test_ask_ner_failure_routes_global(client, mock_db_session):
     mock_embed = AsyncMock()
     mock_embed.extract_names.side_effect = EmbeddingError("NER down")
     with (
-        patch("app.api.routes.ask.embedding_configured", return_value=True),
+        patch("app.ask_core.embedding_configured", return_value=True),
         patch(
-            "app.api.routes.ask.get_embedding_client",
+            "app.ask_core.get_embedding_client",
             return_value=mock_embed,
         ),
         patch(
