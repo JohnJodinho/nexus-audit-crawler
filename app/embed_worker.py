@@ -53,6 +53,7 @@ from app.embedding_client import (
     embed_chunks_with_fallback,
     get_embedding_client,
 )
+from app.graph_entities import extract_page_entities
 from app.models.schema import Page, PageChunk
 from app.observability import emit_event
 from app.redis_client import (
@@ -353,6 +354,30 @@ async def _process_embed_message(
         log.debug(
             "[EMBED] Job %s for %s: %s.", message_id, canonical_url, outcome
         )
+        # Stage 4 entity nodes: after a page is embedded, extract its
+        # entities best effort (one NER request, one rate token). This
+        # never fails the embed job: extraction returns a status dict
+        # instead of raising, and a failure here is logged and left
+        # for the backfill safety net.
+        try:
+            entity_result = await extract_page_entities(
+                session_factory,
+                crawl_id,
+                canonical_url,
+                embed_client,
+                acquire_token=lambda: _take_embed_token(redis),
+            )
+            log.debug(
+                "[EMBED] Entity extraction for %s: %s.",
+                canonical_url,
+                entity_result.get("status"),
+            )
+        except Exception as entity_exc:  # noqa: BLE001 - entity extraction must never fail the embed job
+            log.warning(
+                "[EMBED] Entity extraction failed for %s: %s",
+                canonical_url,
+                entity_exc,
+            )
         await redis.xack(stream, group, message_id)
         return
     except Exception as exc:  # noqa: BLE001 - a failed job must be retried or dead-lettered, never crash the loop

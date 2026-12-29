@@ -359,6 +359,7 @@ Prefix `/api/crawls` unless noted. All crawl routes require auth.
 | `GET /api/crawls/{id}/findings`, `GET …/findings/{finding_id}` | Findings. Items carry `page_url` (Phase 2, C-2 — pre-Phase-2 every finding rendered "No page URL returned") |
 | `PATCH /api/crawls/{id}/findings/{finding_id}` | Update a finding's status |
 | `GET /api/crawls/{id}/graph` | Crawl graph (counts; no renderer in the console) |
+| `GET /api/crawls/{id}/entities`, `GET …/entities/graph`, `GET …/entities/{entity_id}/mentions` | Entity graph (Stage 4, 29 Dec 2026). Distinct PERSON and ORG entities with mention counts, the full graph with names resolved, and the chunks and pages that mention one entity, for citations. Read only; entities are written by the embed worker and the backfill script. |
 | `GET /api/crawls/{id}/export` (singular) vs `GET …/exports/{export_id}` (plural) | Single-export fetch vs export-by-id. Route-ordering guard: the reserved id `previews` can never match `{export_id}` (Phase 2, P2-5) |
 | `POST /api/crawls/{id}/exports` | Create an export job |
 | `GET /api/crawls/{id}/exports/{export_id}`, `GET …/exports/{export_id}/download` | Export status / archive download. A download can be an empty file without warning if `content` is missing only in the old console path (Phase 2, P3-5 fixed the console side) |
@@ -678,6 +679,9 @@ are shown where they changed, so a drift is visible rather than hidden.
 | `audit_findings` | Findings per page. `page_id` FK → `pages.id`; the ORM relationship is correct — the Phase 1 "0 findings per page" display was a field-name mismatch (C-2), not a data bug. | 4,596 (was 4,491) |
 | `page_contacts` | Extracted emails/phones per page. | 1,833 (was 1,197) |
 | `page_links` | Discovered links per page. Was **0 rows despite 612 pages** in Phase 1 (L5); the spider now attaches `discovered_links` (Phase 2) — **32 rows** by 20 Dec 20:20 WAT. Whether 0 was a bug or an unused feature was never proven; the write path now populates it. | 32 |
+| `graph_entities` | One distinct PERSON or ORG entity per crawl (Stage 4, migration 7, 29 Dec 2026). `name` is the canonical name as first seen, `label` PERSON or ORG, `source` ner or structure, `mention_count` is the number of chunks that mention it. Unique (`crawl_id`, `name`, `label`). | not counted |
+| `graph_entity_mentions` | One entity occurrence per chunk (Stage 4, migration 7). Ties each entity to the chunks that evidence it, so answers built from the graph can cite them. Unique (`entity_id`, `chunk_id`). | not counted |
+| `graph_edges` | One relation per entity pair (Stage 4, migration 7). `relation` is `co_occurs` (two entities in the same chunk, one edge per unordered pair per crawl, `weight` is the shared chunk count, `role` empty) or `has_role` (a PERSON with a role in an ORG, from team-page structure, one edge per person, org and role). Unique (`crawl_id`, `source_entity_id`, `target_entity_id`, `relation`, `role`). | not counted |
 | `url_inventory` | Discovered URL inventory. | 504 (Phase 1) |
 | `dropped_telemetry` | Per-link drop records with reason. Live reasons (20 Dec ~20:18 WAT, 4,050 rows, was 3,945): `OFFSITE_DOMAIN` 1,990; `DENY_LIST` 823; `CONTACT_EXTRACTED_PHONE` 498; `URL_DISCOVERED` 469; `CONTACT_EXTRACTED_EMAIL` 270. **Anomaly, unproven as a bug:** 739 rows (469 + 270) carry "dropped" reasons that read like successful work (`URL_DISCOVERED`, `CONTACT_EXTRACTED_EMAIL`). The count grew while the system was otherwise healthy. | 4,050 |
 | `dead_letter_queue` | Permanently failed tasks with reason + task fields. All 14 rows: `spider_yielded_zero_items_or_blocked`, sampled `retry_count` 0 (unchanged since Phase 1). | 14 |
@@ -717,7 +721,13 @@ versioned step (the Part B spec states this for the proposed `system_logs`
 table, migration 3 — **implemented on branch
 `phase-3-observability-backend`, not yet on `main`**; see §4.7). Migration 2 added
 `pages.html_file_id` (Phase 2, P0-3); confirmed live after the 18:10 WAT
-deploy. Migration 1 is the baseline.
+deploy. Migration 1 is the baseline. Migration 5 added `pages.search_text`
+and the generated `search_vector` (query layer Phase 1); migration 6 added
+`page_chunks` (query layer Phase 2). Migration 7 added the entity graph
+tables `graph_entities`, `graph_entity_mentions` and `graph_edges` (query
+layer Stage 4, 29 Dec 2026): deterministic PERSON and ORG nodes from small
+model NER and team-page structure parsing, mentions tying entities to
+chunks for citations, and `co_occurs` plus `has_role` edges.
 
 ### 5.3 Appwrite storage design
 

@@ -35,6 +35,7 @@ from app.api.routes import (
     client_events,
     control,
     crawls,
+    entities,
     events,
     exports,
     findings,
@@ -511,6 +512,7 @@ def create_app() -> FastAPI:
     app.include_router(inspection.router, tags=["Inspection"], **protected_router_options)
     app.include_router(retrieval.router, tags=["Retrieval"], **protected_router_options)
     app.include_router(ask.router, tags=["Ask"], **protected_router_options)
+    app.include_router(entities.router, tags=["Entities"], **protected_router_options)
     app.include_router(
         inspection.url_rules_router,
         prefix="/api",

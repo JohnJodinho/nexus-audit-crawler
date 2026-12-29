@@ -304,6 +304,131 @@ def _add_page_chunks(connection: Connection) -> None:
     )
 
 
+def _add_graph_entities_and_edges(connection: Connection) -> None:
+    """Create the entity graph tables (query layer Stage 4, migration 7).
+
+    One distinct entity per crawl (``graph_entities``), one mention
+    per entity per chunk (``graph_entity_mentions``), and one relation
+    per entity pair (``graph_edges``). Entities are PERSON and ORG
+    names found by deterministic extraction only: small-model NER and
+    team-page structure parsing. No keyword list anywhere.
+
+    ``graph_entities`` dedups by (crawl_id, name, label), so the same
+    person named on many pages is one node; ``mention_count`` is the
+    number of chunks that mention it. ``graph_entity_mentions`` ties
+    each entity to the chunks that evidence it, so answers can cite
+    them. ``graph_edges`` holds two relations: ``co_occurs`` (two
+    entities in the same chunk, one edge per unordered pair per crawl,
+    weight is the shared chunk count, role is empty) and ``has_role``
+    (a PERSON with a role in an ORG, from team-page structure, one
+    edge per person, org and role). Co-occurrence edges are stored
+    with the lower entity id first so the pair is unordered.
+
+    Idempotent: the tables and indexes all use ``IF NOT EXISTS``.
+    """
+    connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.graph_entities (
+                id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                crawl_id        UUID NOT NULL REFERENCES public.crawls (id) ON DELETE CASCADE,
+                name            TEXT NOT NULL,
+                label           VARCHAR(16) NOT NULL,
+                source          VARCHAR(16) NOT NULL,
+                mention_count   INTEGER NOT NULL DEFAULT 0,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+                CONSTRAINT uq_graph_entity_crawl_name_label
+                    UNIQUE (crawl_id, name, label)
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_entities_crawl "
+            "ON public.graph_entities (crawl_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_entities_crawl_name "
+            "ON public.graph_entities (crawl_id, name)"
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.graph_entity_mentions (
+                id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                entity_id   BIGINT NOT NULL REFERENCES public.graph_entities (id) ON DELETE CASCADE,
+                crawl_id    UUID NOT NULL REFERENCES public.crawls (id) ON DELETE CASCADE,
+                page_id     BIGINT NOT NULL REFERENCES public.pages (id) ON DELETE CASCADE,
+                chunk_id    BIGINT NOT NULL REFERENCES public.page_chunks (id) ON DELETE CASCADE,
+                created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                CONSTRAINT uq_graph_mention_entity_chunk
+                    UNIQUE (entity_id, chunk_id)
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_mentions_crawl "
+            "ON public.graph_entity_mentions (crawl_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_mentions_entity "
+            "ON public.graph_entity_mentions (entity_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_mentions_chunk "
+            "ON public.graph_entity_mentions (chunk_id)"
+        )
+    )
+    connection.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS public.graph_edges (
+                id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                crawl_id            UUID NOT NULL REFERENCES public.crawls (id) ON DELETE CASCADE,
+                source_entity_id    BIGINT NOT NULL REFERENCES public.graph_entities (id) ON DELETE CASCADE,
+                target_entity_id    BIGINT NOT NULL REFERENCES public.graph_entities (id) ON DELETE CASCADE,
+                relation            VARCHAR(16) NOT NULL,
+                role                TEXT NOT NULL DEFAULT '',
+                weight              INTEGER NOT NULL DEFAULT 1,
+                chunk_id            BIGINT NULL REFERENCES public.page_chunks (id) ON DELETE CASCADE,
+                page_id             BIGINT NULL REFERENCES public.pages (id) ON DELETE CASCADE,
+                created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+                CONSTRAINT uq_graph_edge_pair
+                    UNIQUE (crawl_id, source_entity_id, target_entity_id, relation, role)
+            )
+            """
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_edges_crawl "
+            "ON public.graph_edges (crawl_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_edges_source "
+            "ON public.graph_edges (source_entity_id)"
+        )
+    )
+    connection.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_graph_edges_target "
+            "ON public.graph_edges (target_entity_id)"
+        )
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (1, "baseline_schema", _apply_baseline),
     (2, "add_page_html_file_id", _add_page_html_file_id),
@@ -311,6 +436,7 @@ _MIGRATIONS: tuple[tuple[int, str, Callable[[Connection], None]], ...] = (
     (4, "reconcile_n5_depth_dropped_inventory", _reconcile_n5_depth_dropped_inventory),
     (5, "add_page_search_text_and_vector", _add_page_search_text_and_vector),
     (6, "add_page_chunks", _add_page_chunks),
+    (7, "add_graph_entities_and_edges", _add_graph_entities_and_edges),
 )
 
 

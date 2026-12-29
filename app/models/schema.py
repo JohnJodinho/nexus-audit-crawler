@@ -192,6 +192,126 @@ class PageChunk(Base):
     )
 
 
+class GraphEntity(Base):
+    """One distinct named entity in a crawl (Stage 4 graph node).
+
+    ``name`` is the canonical name as first seen (leading article
+    stripped, whitespace collapsed). Dedup is by (crawl_id, name,
+    label), so the same person named on many pages is one node.
+    ``label`` is PERSON or ORG. ``source`` is ner (small-model NER)
+    or structure (team-page structure parsing). ``mention_count`` is
+    the number of chunks that mention it, recomputed from the
+    mentions table whenever a page is rebuilt. The table expression
+    must match migration 7 exactly, since a fresh database gets it
+    from ``create_all`` while an existing one gets it from the
+    migration.
+    """
+
+    __tablename__ = "graph_entities"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    crawl_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("crawls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    label: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    mention_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "crawl_id", "name", "label",
+            name="uq_graph_entity_crawl_name_label",
+        ),
+        Index("ix_graph_entities_crawl_name", "crawl_id", "name"),
+    )
+
+
+class GraphEntityMention(Base):
+    """One entity occurrence in one chunk (Stage 4 graph evidence).
+
+    Ties an entity to the chunks that mention it, so answers built
+    from the graph can cite the chunk and page. One row per
+    (entity, chunk) pair.
+    """
+
+    __tablename__ = "graph_entity_mentions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    entity_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("graph_entities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    crawl_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("crawls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    page_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("pages.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("page_chunks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "entity_id", "chunk_id",
+            name="uq_graph_mention_entity_chunk",
+        ),
+    )
+
+
+class GraphEdge(Base):
+    """One relation between two entities in a crawl (Stage 4 graph edge).
+
+    ``relation`` is co_occurs (two entities in the same chunk, one
+    edge per unordered pair per crawl, weight is the shared chunk
+    count, role is empty) or has_role (a PERSON with a role in an ORG,
+    from team-page structure, one edge per person, org and role).
+    Co-occurrence edges are stored with the lower entity id first so
+    the pair is unordered. ``chunk_id`` and ``page_id`` are the
+    evidence for the edge (the first chunk where the pair co-occurs,
+    or the chunk the role was read from).
+    """
+
+    __tablename__ = "graph_edges"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    crawl_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("crawls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_entity_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("graph_entities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    target_entity_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("graph_entities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    relation: Mapped[str] = mapped_column(String(16), nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    weight: Mapped[int] = mapped_column(Integer, default=1)
+    chunk_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger, ForeignKey("page_chunks.id", ondelete="CASCADE"), nullable=True
+    )
+    page_id: Mapped[Optional[int]] = mapped_column(
+        BigInteger, ForeignKey("pages.id", ondelete="CASCADE"), nullable=True
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "crawl_id", "source_entity_id", "target_entity_id",
+            "relation", "role",
+            name="uq_graph_edge_pair",
+        ),
+    )
+
+
 class SystemLog(Base):
     """One durable operational log row (Phase 3 Part B observability).
 
