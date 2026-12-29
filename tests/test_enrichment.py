@@ -81,13 +81,13 @@ async def test_rewrite_returns_llm_reply():
     assert client.calls == 1
 
 
-async def test_rewrite_uses_256_token_budget():
-    from app.enrichment import ENRICHMENT_MAX_TOKENS
+async def test_rewrite_uses_512_token_budget():
+    from app.config import settings
 
-    assert ENRICHMENT_MAX_TOKENS == 256
+    assert settings.ENRICHMENT_MAX_TOKENS == 512
     client = FakeLLMClient(reply="courses offered ZIT")
     await rewrite_question("How many courses are offered?", llm_client=client)
-    assert client.last_max_tokens == 256
+    assert client.last_max_tokens == 512
 
 
 async def test_rewrite_not_configured_returns_none_and_makes_no_call():
@@ -169,7 +169,7 @@ async def test_try_enriched_retrieval_uses_covering_pass():
 async def test_try_enriched_retrieval_none_when_pass_does_not_cover():
     db = AsyncMock()
     bare = _retrieval(
-        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
     )
     client = FakeLLMClient(reply="refund policy")
     with patch(

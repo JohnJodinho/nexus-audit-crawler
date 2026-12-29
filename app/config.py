@@ -107,6 +107,18 @@ class Settings(BaseSettings):
     EMBED_MAX_ATTEMPTS: int = 3
 
     # -----------------------------------------------------------------------
+    # Ask coverage gate (Phase 3)
+    # -----------------------------------------------------------------------
+    # The reranked top chunk covers the question when its cross-encoder
+    # score is above this threshold. Measured live 29 Dec 2026 from the
+    # golden 10 (answered, lowest top score 2.50) and 8 unanswered
+    # questions (highest top score -10.24): the value -4.0 sits near
+    # the midpoint of the gap, with about 6 points of margin on both
+    # sides. The code default is -4.0; set RERANK_RELEVANCE_THRESHOLD
+    # in the environment to overwrite it, with no code change.
+    RERANK_RELEVANCE_THRESHOLD: float = -4.0
+
+    # -----------------------------------------------------------------------
     # LLM (Groq chat completions)
     # -----------------------------------------------------------------------
     # The backend's LLM client. Added to replace the regex question
@@ -128,6 +140,18 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "openai/gpt-oss-20b"
     GROQ_FALLBACK_MODEL: str = "qwen/qwen3.8-27b"
+
+    # The token budget for the enrichment rewrite (Stage 5). The
+    # rewrite is a short search query, so it needs few tokens for the
+    # output. But the model is gpt-oss-20b, a reasoning model, and its
+    # reasoning tokens count toward max_tokens. At 128 the rewrite
+    # returned an empty message live four times in a row on 29 Dec
+    # 2026, while the decomposition call at 256 worked. The budget is
+    # 512, double the decomposition budget, so the model has ample
+    # room to reason and still produce the rewritten query. The code
+    # default is 512; set ENRICHMENT_MAX_TOKENS in the environment
+    # to overwrite it, with no code change.
+    ENRICHMENT_MAX_TOKENS: int = 512
 
     # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
