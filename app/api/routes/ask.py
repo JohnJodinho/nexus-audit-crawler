@@ -2,9 +2,12 @@
 
 POST /api/crawls/{crawl_id}/ask answers a natural-language question
 about a crawled site from the retrieved chunks only, with source pages
-and citations. There is no LLM call at this stage: the answer is the
-most relevant retrieved chunk, and "The site does not say" is a valid
-answer when the retrieved evidence does not cover the question.
+and citations. The answer is the most relevant retrieved chunk, and
+"The site does not say" is a valid answer when the retrieved evidence
+does not cover the question. The single-question path makes no LLM
+call. With multi_hop: true the LLM is used only to split the question
+into sub-questions; it never writes the answer, which still comes
+only from the retrieved chunks and the entity graph.
 
 Routing is deterministic, NER plus rules, with a fallback to both.
 A PERSON or ORG named entity in the question routes it local (the
