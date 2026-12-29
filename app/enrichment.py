@@ -35,8 +35,14 @@ from app.llm_client import LLMClient, LLMError, get_llm_client
 
 log = logging.getLogger("audit_crawler.enrichment")
 
-# The rewrite is a short search query, so it needs few tokens.
-ENRICHMENT_MAX_TOKENS = 128
+# The rewrite is a short search query, so it needs few tokens for
+# the output. But the model is gpt-oss-20b, a reasoning model, and
+# its reasoning tokens count toward max_tokens. At 128 the rewrite
+# returned an empty message live four times in a row on 29 Dec 2026,
+# while the decomposition call at 256 worked. The budget is 256, the
+# same as decomposition, so the model has room to reason and still
+# produce the rewritten query.
+ENRICHMENT_MAX_TOKENS = 256
 
 # A rewritten query longer than this is not a short search query,
 # so it is treated as unusable and no enrichment runs.

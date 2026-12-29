@@ -28,6 +28,7 @@ class FakeLLMClient:
         self._exc = exc
         self._configured = configured
         self.calls = 0
+        self.last_max_tokens = None
 
     @property
     def configured(self):
@@ -35,6 +36,7 @@ class FakeLLMClient:
 
     async def complete(self, messages, temperature=0.0, max_tokens=256):
         self.calls += 1
+        self.last_max_tokens = max_tokens
         if self._exc is not None:
             raise self._exc
         return self._reply
@@ -77,6 +79,15 @@ async def test_rewrite_returns_llm_reply():
     )
     assert rewritten == "courses offered ZIT"
     assert client.calls == 1
+
+
+async def test_rewrite_uses_256_token_budget():
+    from app.enrichment import ENRICHMENT_MAX_TOKENS
+
+    assert ENRICHMENT_MAX_TOKENS == 256
+    client = FakeLLMClient(reply="courses offered ZIT")
+    await rewrite_question("How many courses are offered?", llm_client=client)
+    assert client.last_max_tokens == 256
 
 
 async def test_rewrite_not_configured_returns_none_and_makes_no_call():
