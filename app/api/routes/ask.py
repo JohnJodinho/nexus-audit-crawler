@@ -33,87 +33,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db
 from app.api.routes.inspection import _require_crawl
 from app.api.routes.retrieval import run_retrieval
-from app.embedding_client import (
-    EmbeddingError,
-    embedding_configured,
-    get_embedding_client,
+from app.ask_core import (
+    NOT_STATED_ANSWER,
+    RERANK_RELEVANCE_THRESHOLD,
+    _answer_text,
+    _covers,
+    _evidence,
+    _named_entities,
+    _route_for,
 )
+from app.multi_hop import run_multi_hop
 from app.retrieval import DEFAULT_LIMIT, MAX_LIMIT
 
 log = logging.getLogger("audit_crawler.ask")
 
 router = APIRouter()
 
-# Fixed coverage gate. A reranked top chunk covers the question when
-# its cross-encoder score is above zero (relevant rather than not).
-RERANK_RELEVANCE_THRESHOLD = 0.0
-NOT_STATED_ANSWER = "The site does not say."
-
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1)
     limit: int = Field(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
-
-
-async def _named_entities(question: str) -> list[dict[str, Any]]:
-    """PERSON/ORG spans in the question, or an empty list when NER is off."""
-    if not embedding_configured():
-        return []
-    try:
-        client = get_embedding_client()
-        return await client.extract_names(question)
-    except EmbeddingError as exc:
-        log.warning("[ASK] NER failed, routing global: %s", exc)
-        return []
-
-
-def _route_for(entities: list[dict[str, Any]]) -> str:
-    """Local when the question names a person or organisation, else global."""
-    for entity in entities:
-        if entity.get("label") in ("PERSON", "ORG"):
-            return "local"
-    return "global"
-
-
-def _covers(retrieval: dict[str, Any]) -> bool:
-    """True when the top retrieved chunk covers the question."""
-    results = retrieval.get("results") or []
-    if not results:
-        return False
-    if retrieval.get("reranked"):
-        top_score = results[0].get("rerank_score")
-        return top_score is not None and top_score > RERANK_RELEVANCE_THRESHOLD
-    return True
-
-
-def _answer_text(retrieval: dict[str, Any], covered: bool) -> str:
-    """Top evidence snippet when covered, else the not-stated answer."""
-    if not covered:
-        return NOT_STATED_ANSWER
-    results = retrieval.get("results") or []
-    return str(results[0].get("snippet", "") or "")
-
-
-def _evidence(retrieval: dict[str, Any]) -> list[dict[str, Any]]:
-    """Retrieved chunks as citations, best first, with their rank."""
-    evidence: list[dict[str, Any]] = []
-    for pos, result in enumerate(retrieval.get("results") or [], start=1):
-        evidence.append(
-            {
-                "rank": pos,
-                "chunk_id": result.get("chunk_id"),
-                "page_id": result.get("page_id"),
-                "url": result.get("url"),
-                "title": result.get("title"),
-                "heading_path": result.get("heading_path") or [],
-                "snippet": result.get("snippet"),
-                "bm25_rank": result.get("bm25_rank"),
-                "vector_rank": result.get("vector_rank"),
-                "rrf_score": result.get("rrf_score"),
-                "rerank_score": result.get("rerank_score"),
-            }
-        )
-    return evidence
+    multi_hop: bool = False
 
 
 @router.post("/{crawl_id}/ask")
@@ -124,6 +64,15 @@ async def ask(
 ):
     crawl_uuid = await _require_crawl(db, crawl_id)
     question = payload.question
+
+    # Multi-hop path: bounded decomposition into at most 3 hops, each
+    # with its own retrieval, coverage check and citations, plus a
+    # graph hop for people or role sub-questions.
+    if payload.multi_hop:
+        return await run_multi_hop(
+            db, crawl_uuid, question, payload.limit, True
+        )
+
     entities = await _named_entities(question)
     route = _route_for(entities)
 
