@@ -126,11 +126,11 @@ async def test_auth_fails_closed_when_server_configuration_is_missing(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_login_returns_short_lived_token_for_valid_credentials(
+async def test_login_returns_48_hour_token_for_valid_credentials(
     configure_auth,
     monkeypatch,
 ):
-    username, password, _ = configure_auth
+    username, password, secret = configure_auth
     monkeypatch.setattr(
         "app.api.routes.auth.enforce_login_rate_limit",
         AsyncMock(return_value=None),
@@ -147,13 +147,27 @@ async def test_login_returns_short_lived_token_for_valid_credentials(
     assert response.status_code == 200
     result = response.json()
     assert result["token_type"] == "bearer"
-    # Canonical token lifetime is 3600 s (code + OpenAPI); the old 900 s
-    # value here encoded the stale docs (Phase 1 finding P1-5).
-    assert result["expires_in"] == 3600
+    # Canonical token lifetime is 172800 s (48 hours, app wide, decided
+    # 29 Dec 2026). The old 3600 s value was the 1-hour operator token.
+    assert result["expires_in"] == 172800
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["pragma"] == "no-cache"
     principal = await _authenticate(result["access_token"])
     assert principal.subject == username
+
+
+@pytest.mark.asyncio
+async def test_issued_token_expires_48_hours_after_issue(configure_auth):
+    username, _, secret = configure_auth
+    token = auth.issue_access_token(username)
+    claims = jwt.decode(
+        token,
+        secret,
+        algorithms=["HS256"],
+        audience=auth._TOKEN_AUDIENCE,
+        issuer=auth._TOKEN_ISSUER,
+    )
+    assert claims["exp"] - claims["iat"] == 172800
 
 
 @pytest.mark.asyncio
