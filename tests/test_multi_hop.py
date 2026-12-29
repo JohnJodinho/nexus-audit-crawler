@@ -21,6 +21,7 @@ from app.api.app import create_app
 from app.api.auth import Principal, require_authenticated_principal
 from app.api.deps import get_db, get_redis
 from app.api.routes.ask import NOT_STATED_ANSWER
+from app.llm_client import LLMError
 from app.models.schema import Page, PageChunk
 from app.multi_hop import (
     MAX_HOPS,
@@ -30,6 +31,31 @@ from app.multi_hop import (
     is_people_role_question,
     run_multi_hop,
 )
+
+
+class FakeLLMClient:
+    """Stand-in for the Groq client: returns a canned reply or raises."""
+
+    def __init__(self, reply=None, exc=None, configured=True):
+        self._reply = reply
+        self._exc = exc
+        self._configured = configured
+
+    @property
+    def configured(self):
+        return self._configured
+
+    async def complete(self, messages, temperature=0.0, max_tokens=256):
+        if self._exc is not None:
+            raise self._exc
+        return self._reply
+
+
+def _fake_split(sub_questions):
+    """A fake client that returns the given sub-questions as JSON."""
+    import json
+
+    return FakeLLMClient(reply=json.dumps(sub_questions))
 
 
 @pytest_asyncio.fixture
@@ -107,35 +133,66 @@ def _retrieval(results, reranked=True, mode="hybrid"):
     }
 
 
-def test_decompose_splits_on_and():
-    clauses = decompose_question(
-        "What is this business about, and who are the key decision makers?"
+async def test_decompose_llm_splits_compound():
+    client = _fake_split(
+        ["What is this business about", "who are the key decision makers"]
+    )
+    clauses = await decompose_question(
+        "What is this business about, and who are the key decision makers?",
+        client,
     )
     assert clauses == [
-        "What is this business about,",
+        "What is this business about",
         "who are the key decision makers",
     ]
 
 
-def test_decompose_splits_on_semicolon_and_question_mark():
-    clauses = decompose_question("What do you offer? Who leads it; where is it?")
-    assert clauses == ["What do you offer", "Who leads it", "where is it"]
-
-
-def test_decompose_caps_at_max_hops():
-    question = "One? Two? Three? Four? Five?"
-    assert len(decompose_question(question)) == MAX_HOPS
-    assert MAX_HOPS == 3
-
-
-def test_decompose_single_clause_is_one_hop():
-    assert decompose_question("How many courses are offered?") == [
-        "How many courses are offered"
+async def test_decompose_llm_single_question_is_one_hop():
+    client = _fake_split(["How many courses are offered?"])
+    assert await decompose_question("How many courses are offered?", client) == [
+        "How many courses are offered?"
     ]
 
 
-def test_decompose_empty_question_is_no_hops():
-    assert decompose_question("") == []
+async def test_decompose_llm_caps_at_max_hops():
+    client = _fake_split(["One", "Two", "Three", "Four", "Five"])
+    clauses = await decompose_question("One? Two? Three? Four? Five?", client)
+    assert len(clauses) == MAX_HOPS
+    assert MAX_HOPS == 3
+
+
+async def test_decompose_llm_failure_falls_back_to_single_hop():
+    client = FakeLLMClient(exc=LLMError("LLM down"))
+    question = "What is this business about, and who leads it?"
+    assert await decompose_question(question, client) == [question]
+
+
+async def test_decompose_llm_garbage_reply_falls_back_to_single_hop():
+    client = FakeLLMClient(reply="not a list at all")
+    question = "What is this business about, and who leads it?"
+    assert await decompose_question(question, client) == [question]
+
+
+async def test_decompose_llm_empty_list_falls_back_to_single_hop():
+    client = FakeLLMClient(reply="[]")
+    question = "What is this business about, and who leads it?"
+    assert await decompose_question(question, client) == [question]
+
+
+async def test_decompose_llm_not_configured_falls_back_to_single_hop():
+    client = FakeLLMClient(reply='["A", "B"]', configured=False)
+    question = "What is this business about, and who leads it?"
+    assert await decompose_question(question, client) == [question]
+
+
+async def test_decompose_llm_code_fence_reply_is_parsed():
+    client = FakeLLMClient(reply='```json\n["A", "B"]\n```')
+    assert await decompose_question("A and B?", client) == ["A", "B"]
+
+
+async def test_decompose_empty_question_is_no_hops():
+    client = _fake_split(["never used"])
+    assert await decompose_question("", client) == []
 
 
 def test_is_people_role_question_person_entity():
@@ -207,6 +264,9 @@ async def test_multi_hop_two_clauses_both_answered(mock_db_session):
             crawl_uuid,
             "What is this business about, and who leads the programme?",
             10,
+            llm_client=_fake_split(
+                ["What is this business about", "who leads the programme"]
+            ),
         )
     assert result["multi_hop"] is True
     assert result["route"] == "multi_hop"
@@ -251,6 +311,9 @@ async def test_multi_hop_partial_when_one_hop_uncovered(mock_db_session):
             crawl_uuid,
             "What is this business about, and what is the refund policy?",
             10,
+            llm_client=_fake_split(
+                ["What is this business about", "what is the refund policy"]
+            ),
         )
     assert result["verdict"] == "partial"
     assert result["answered"] is True
@@ -275,7 +338,8 @@ async def test_multi_hop_not_stated_when_nothing_covered(mock_db_session):
         ),
     ):
         result = await run_multi_hop(
-            mock_db_session, crawl_uuid, "What is the refund policy?", 10
+            mock_db_session, crawl_uuid, "What is the refund policy?", 10,
+            llm_client=_fake_split(["What is the refund policy?"]),
         )
     assert result["verdict"] == "not_stated"
     assert result["answered"] is False
@@ -315,6 +379,7 @@ async def test_multi_hop_graph_hop_names_people_with_roles(mock_db_session):
             crawl_uuid,
             "Who are the key decision makers?",
             10,
+            llm_client=_fake_split(["Who are the key decision makers?"]),
         )
     assert len(result["hops"]) == 1
     hop = result["hops"][0]
@@ -347,6 +412,7 @@ async def test_multi_hop_graph_failure_does_not_fail_hop(mock_db_session):
             crawl_uuid,
             "Who are the key decision makers?",
             10,
+            llm_client=_fake_split(["Who are the key decision makers?"]),
         )
     assert result["hops"][0]["answered"] is True
     assert result["hops"][0]["graph_people"] == []
@@ -369,11 +435,45 @@ async def test_multi_hop_local_fallback_to_both(mock_db_session):
         ),
     ):
         result = await run_multi_hop(
-            mock_db_session, crawl_uuid, "Who are ZIT's partners?", 10
+            mock_db_session, crawl_uuid, "Who are ZIT's partners?", 10,
+            llm_client=_fake_split(["Who are ZIT's partners?"]),
         )
     assert result["hops"][0]["route"] == "both"
     assert result["hops"][0]["answered"] is True
     assert run_mock.await_count == 2
+
+
+async def test_multi_hop_llm_failure_falls_back_to_single_hop(
+    mock_db_session,
+):
+    crawl_uuid = uuid.uuid4()
+    retrieval = _retrieval(
+        [_result(1, "We are a technology institute.", rerank_score=0.9)]
+    )
+    ner = AsyncMock(return_value=[])
+    run_mock = AsyncMock(return_value=retrieval)
+    with (
+        patch("app.multi_hop._named_entities", new=ner),
+        patch("app.multi_hop.run_retrieval", new=run_mock),
+        patch(
+            "app.multi_hop.graph_people",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = await run_multi_hop(
+            mock_db_session,
+            crawl_uuid,
+            "What is this business about, and who leads the programme?",
+            10,
+            llm_client=FakeLLMClient(exc=LLMError("LLM down")),
+        )
+    assert len(result["hops"]) == 1
+    assert (
+        result["hops"][0]["sub_question"]
+        == "What is this business about, and who leads the programme?"
+    )
+    assert result["verdict"] == "answered"
+    assert "technology institute" in result["answer"]
 
 
 async def test_ask_multi_hop_flag_returns_multi_hop_shape(

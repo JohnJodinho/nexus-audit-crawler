@@ -1,11 +1,13 @@
 """Multi-hop reasoning for the query layer.
 
 POST /api/crawls/{crawl_id}/ask with ``multi_hop: true`` answers a
-compound question by bounded decomposition, with no LLM call at this
-stage. The question is split into sub-questions (at most 3 hops),
-each sub-question is routed and retrieved on its own with a fixed
-chunk budget, each gets its own coverage check, and the answer is the
-per-hop answers joined, with a citation per claim.
+compound question by bounded decomposition, with an LLM call only to
+split the question. The question is split into sub-questions (at most
+3 hops), each sub-question is routed and retrieved on its own with a
+fixed chunk budget, each gets its own coverage check, and the answer
+is the per-hop answers joined, with a citation per claim. The LLM
+never writes the answer: the answer comes only from the retrieved
+chunks and the entity graph.
 
 A sub-question about people or roles also takes a graph hop: it
 follows the Stage 4 entity graph (PERSON nodes with has_role edges
@@ -13,6 +15,14 @@ to an ORG) and cites the chunk the role was read from. That is the
 hop that answers "who are the key decision makers" from the graph
 rather than from a single retrieved chunk. When the graph has no
 such people, the hop falls back to its retrieval evidence only.
+
+The splitting is done by the LLM, never by a rule. A regex split was
+tried first and John rejected it outright: it is a prototype that
+works as a demo and fails in the real world, the same failure he saw
+with regex intent routing in the ZIT assistant. There is no regex
+split anywhere in this path. When the LLM is not configured, the call
+fails, or the reply is not a usable list, the whole question is one
+sub-question (single-hop, the Phase 3 behaviour).
 
 Fixed gates, explicit and never tuned per question:
 - MAX_HOPS is 3 sub-questions.
@@ -25,8 +35,8 @@ Fixed gates, explicit and never tuned per question:
 
 from __future__ import annotations
 
+import json
 import logging
-import re
 from typing import Any
 
 from sqlalchemy import select
@@ -43,6 +53,7 @@ from app.ask_core import (
     _route_for,
 )
 from app.graph_entities import ROLE_VOCABULARY
+from app.llm_client import LLMClient, LLMError, get_llm_client
 from app.models.schema import GraphEdge, GraphEntity, Page, PageChunk
 
 log = logging.getLogger("audit_crawler.multi_hop")
@@ -75,18 +86,104 @@ PEOPLE_ROLE_PHRASES: tuple[str, ...] = (
 )
 
 
-def decompose_question(question: str) -> list[str]:
-    """Split a compound question into sub-questions, at most MAX_HOPS.
+# The instruction given to the LLM for splitting. It asks for a JSON
+# array only, so the reply can be parsed without guessing. The LLM
+# reads the question and decides the split; no rule here touches it.
+DECOMPOSE_SYSTEM_PROMPT = (
+    "You split a compound question into the separate sub-questions it "
+    "asks, so each can be answered on its own. Return ONLY a JSON "
+    "array of strings, at most 3 items, in the order the parts appear "
+    "in the question. Return nothing else, no explanation, no "
+    "markdown. If the question asks only one thing, return an array "
+    "with that one question."
+)
 
-    Clauses are split on " and ", semicolons and question marks, so
-    "What is this business about, and who are the key decision
-    makers?" becomes two sub-questions. A single-clause question
-    returns one sub-question. Empty clauses are dropped.
+
+def _parse_sub_questions(reply: str) -> list[str] | None:
+    """Parse the LLM reply into sub-questions, or None when unusable.
+
+    Accepts a bare JSON array, or one wrapped in a markdown code
+    fence. Anything else, an empty list, or a list with no usable
+    strings returns None, and the caller falls back to single-hop.
     """
-    parts = re.split(r"\s+and\s+|;\s*|\?\s*", question or "")
-    clauses = [part.strip().rstrip("?").strip() for part in parts]
-    clauses = [clause for clause in clauses if clause]
-    return clauses[:MAX_HOPS]
+    text = (reply or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        lines = [line for line in lines if not line.strip().startswith("```")]
+        text = "\n".join(lines).strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("[")
+        end = text.rfind("]")
+        if start >= 0 and end > start:
+            try:
+                parsed = json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                return None
+        else:
+            return None
+    if not isinstance(parsed, list):
+        return None
+    items = [str(item).strip() for item in parsed if str(item).strip()]
+    if not items:
+        return None
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return unique[:MAX_HOPS]
+
+
+async def decompose_question(
+    question: str, llm_client: LLMClient | None = None
+) -> list[str]:
+    """Split a compound question into sub-questions with the LLM.
+
+    The LLM does the splitting, not a rule: it reads the question and
+    returns the separate sub-questions it asks, at most MAX_HOPS.
+    When the LLM is not configured, the call fails, or the reply is
+    not a usable list, the whole question is one sub-question
+    (single-hop, the Phase 3 behaviour). There is no regex split
+    anywhere in this path. An empty question returns no hops.
+    """
+    if not (question or "").strip():
+        return []
+    client = llm_client or get_llm_client()
+    if not client.configured:
+        log.warning(
+            "[MULTI_HOP] LLM not configured, single-hop for question."
+        )
+        return [question]
+    try:
+        reply = await client.complete(
+            [
+                {"role": "system", "content": DECOMPOSE_SYSTEM_PROMPT},
+                {"role": "user", "content": question},
+            ],
+            temperature=0.0,
+            max_tokens=256,
+        )
+    except LLMError as exc:
+        log.warning(
+            "[MULTI_HOP] LLM decomposition failed, single-hop: %s", exc
+        )
+        return [question]
+    sub_questions = _parse_sub_questions(reply)
+    if sub_questions is None:
+        log.warning(
+            "[MULTI_HOP] LLM reply was not a usable list, single-hop."
+        )
+        return [question]
+    log.info(
+        "[MULTI_HOP] Split into %d sub-question(s).", len(sub_questions)
+    )
+    return sub_questions
 
 
 def is_people_role_question(
@@ -221,16 +318,20 @@ async def run_multi_hop(
     question: str,
     limit: int,
     use_reranker: bool = True,
+    llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
     """Answer a question by bounded decomposition into at most 3 hops.
 
-    Each sub-question is routed and retrieved with the per-hop chunk
-    budget and its own coverage check. A people or role sub-question
-    also takes a graph hop over the entity graph. The response
-    carries one hop per sub-question, each with its own verdict,
-    answer and evidence, plus the combined answer and evidence.
+    The LLM splits the question into sub-questions; when it cannot,
+    the whole question is one hop (single-hop, the Phase 3
+    behaviour). Each sub-question is routed and retrieved with the
+    per-hop chunk budget and its own coverage check. A people or role
+    sub-question also takes a graph hop over the entity graph. The
+    response carries one hop per sub-question, each with its own
+    verdict, answer and evidence, plus the combined answer and
+    evidence.
     """
-    sub_questions = decompose_question(question)
+    sub_questions = await decompose_question(question, llm_client)
     hops: list[dict[str, Any]] = []
     all_entities: list[dict[str, Any]] = []
     combined_evidence: list[dict[str, Any]] = []
