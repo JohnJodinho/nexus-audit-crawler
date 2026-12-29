@@ -107,7 +107,7 @@ class Settings(BaseSettings):
     EMBED_MAX_ATTEMPTS: int = 3
 
     # -----------------------------------------------------------------------
-    # LLM (OpenRouter chat completions, free tier)
+    # LLM (Groq chat completions)
     # -----------------------------------------------------------------------
     # The backend's LLM client. Added to replace the regex question
     # splitting in multi-hop reasoning, which John rejected: a regex
@@ -117,15 +117,17 @@ class Settings(BaseSettings):
     # the environment only, never hard-coded. The key is a secret and
     # is never printed or logged. Empty key means the LLM is not
     # configured and callers fall back to single-hop. The provider
-    # is OpenRouter (OpenAI-compatible, https://openrouter.ai/api/v1),
-    # free tier models only. The primary model is z-ai/glm-5.3:free;
-    # the fallback model, used once when the primary returns 404
-    # (model not found), is google/gemma-4-31b-it:free. Both are
-    # free (prompt and completion price 0). Never use a paid model.
-    OPENROUTER_API_URL: str = "https://openrouter.ai/api/v1"
-    OPENROUTER_API_KEY: str = ""
-    OPENROUTER_MODEL: str = "z-ai/glm-5.3:free"
-    OPENROUTER_FALLBACK_MODEL: str = "google/gemma-4-31b-it:free"
+    # is Groq (OpenAI-compatible, https://api.groq.com/openai/v1).
+    # The primary model is openai/gpt-oss-20b; the fallback model,
+    # used once when the primary returns 404 (model not found) or
+    # 429 (rate limit, after waiting the retry-after once), is
+    # qwen/qwen3.8-27b. Both are on the Groq free tier: RPM 10, RPD
+    # 100, TPM 8K, TPD 200K per model, so the two together give 200
+    # LLM calls a day. Never use a paid model.
+    GROQ_API_URL: str = "https://api.groq.com/openai/v1"
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
+    GROQ_FALLBACK_MODEL: str = "qwen/qwen3.8-27b"
 
     # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
