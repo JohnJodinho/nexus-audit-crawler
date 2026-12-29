@@ -107,19 +107,25 @@ class Settings(BaseSettings):
     EMBED_MAX_ATTEMPTS: int = 3
 
     # -----------------------------------------------------------------------
-    # LLM (Groq chat completions)
+    # LLM (OpenRouter chat completions, free tier)
     # -----------------------------------------------------------------------
-    # The backend's first LLM client. Added to replace the regex
-    # question splitting in multi-hop reasoning, which John rejected:
-    # a regex split is a prototype that works as a demo and fails in
-    # the real world. The LLM splits the question into sub-questions
+    # The backend's LLM client. Added to replace the regex question
+    # splitting in multi-hop reasoning, which John rejected: a regex
+    # split is a prototype that works as a demo and fails in the
+    # real world. The LLM splits the question into sub-questions
     # only; it never writes the answer. The model and key come from
     # the environment only, never hard-coded. The key is a secret and
     # is never printed or logged. Empty key means the LLM is not
-    # configured and callers fall back to single-hop.
-    GROQ_API_URL: str = "https://api.groq.com/openai/v1"
-    GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "gpt-oss-20b"
+    # configured and callers fall back to single-hop. The provider
+    # is OpenRouter (OpenAI-compatible, https://openrouter.ai/api/v1),
+    # free tier models only. The primary model is z-ai/glm-5.3:free;
+    # the fallback model, used once when the primary returns 404
+    # (model not found), is google/gemma-4-31b-it:free. Both are
+    # free (prompt and completion price 0). Never use a paid model.
+    OPENROUTER_API_URL: str = "https://openrouter.ai/api/v1"
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_MODEL: str = "z-ai/glm-5.3:free"
+    OPENROUTER_FALLBACK_MODEL: str = "google/gemma-4-31b-it:free"
 
     # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
