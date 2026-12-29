@@ -295,6 +295,18 @@ async def test_eval_token_accepted_on_search_path(
 
 
 @pytest.mark.asyncio
+async def test_eval_token_accepted_on_ask_path(
+    configure_auth, configure_eval_token
+):
+    principal = await _authenticate(
+        configure_eval_token, path="/api/crawls/some-crawl/ask"
+    )
+
+    assert principal.subject == "evaluation"
+    assert principal.actor_type == "evaluation"
+
+
+@pytest.mark.asyncio
 async def test_eval_token_rejected_on_other_paths(
     configure_auth, configure_eval_token
 ):
