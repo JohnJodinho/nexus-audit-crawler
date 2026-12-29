@@ -1,0 +1,205 @@
+"""Tests for LLM enrichment on demand (Stage 5).
+
+When a retrieval pass does not cover the question, the LLM rewrites
+it into a short search query and retrieval runs once more with the
+rewritten query. The answer still comes only from the retrieved
+chunks. Every enrichment failure keeps the original result.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.enrichment import (
+    ENRICHED_QUERY_MAX_CHARS,
+    rewrite_question,
+    try_enriched_retrieval,
+)
+from app.llm_client import LLMError
+
+
+class FakeLLMClient:
+    """Stand-in for the OpenRouter client: returns a canned reply or raises."""
+
+    def __init__(self, reply=None, exc=None, configured=True):
+        self._reply = reply
+        self._exc = exc
+        self._configured = configured
+        self.calls = 0
+
+    @property
+    def configured(self):
+        return self._configured
+
+    async def complete(self, messages, temperature=0.0, max_tokens=256):
+        self.calls += 1
+        if self._exc is not None:
+            raise self._exc
+        return self._reply
+
+
+def _result(chunk_id, snippet, rerank_score=None):
+    return {
+        "chunk_id": chunk_id,
+        "page_id": 10,
+        "url": "https://www.zibeh.ng/about",
+        "title": "About",
+        "heading_path": ["About ZIT"],
+        "breadcrumb": "About ZIT",
+        "snippet": snippet,
+        "start_offset": 0,
+        "end_offset": len(snippet),
+        "bm25_rank": 1,
+        "vector_rank": 1,
+        "rrf_score": 0.01,
+        "rerank_score": rerank_score,
+    }
+
+
+def _retrieval(results, reranked=True, mode="hybrid"):
+    return {
+        "query": "q",
+        "crawl_id": "x",
+        "retrieval_mode": mode,
+        "embeddings_available": mode == "hybrid",
+        "reranked": reranked,
+        "total_candidates": len(results),
+        "results": results,
+    }
+
+
+async def test_rewrite_returns_llm_reply():
+    client = FakeLLMClient(reply="courses offered ZIT")
+    rewritten = await rewrite_question(
+        "How many courses are offered?", llm_client=client
+    )
+    assert rewritten == "courses offered ZIT"
+    assert client.calls == 1
+
+
+async def test_rewrite_not_configured_returns_none_and_makes_no_call():
+    client = FakeLLMClient(reply="courses offered ZIT", configured=False)
+    rewritten = await rewrite_question(
+        "How many courses are offered?", llm_client=client
+    )
+    assert rewritten is None
+    assert client.calls == 0
+
+
+async def test_rewrite_llm_error_returns_none():
+    client = FakeLLMClient(exc=LLMError("boom"))
+    rewritten = await rewrite_question(
+        "How many courses are offered?", llm_client=client
+    )
+    assert rewritten is None
+
+
+async def test_rewrite_empty_reply_returns_none():
+    client = FakeLLMClient(reply="   \n  ")
+    rewritten = await rewrite_question(
+        "How many courses are offered?", llm_client=client
+    )
+    assert rewritten is None
+
+
+async def test_rewrite_identical_to_question_returns_none():
+    client = FakeLLMClient(reply="  How many courses are offered? ")
+    rewritten = await rewrite_question(
+        "how many courses are offered?", llm_client=client
+    )
+    assert rewritten is None
+
+
+async def test_rewrite_takes_first_line():
+    client = FakeLLMClient(reply="refund policy\nSome extra line here")
+    rewritten = await rewrite_question(
+        "What is the refund policy?", llm_client=client
+    )
+    assert rewritten == "refund policy"
+
+
+async def test_rewrite_too_long_returns_none():
+    client = FakeLLMClient(reply="x" * (ENRICHED_QUERY_MAX_CHARS + 1))
+    rewritten = await rewrite_question(
+        "What is the refund policy?", llm_client=client
+    )
+    assert rewritten is None
+
+
+async def test_rewrite_empty_question_returns_none():
+    client = FakeLLMClient(reply="refund policy")
+    rewritten = await rewrite_question("   ", llm_client=client)
+    assert rewritten is None
+    assert client.calls == 0
+
+
+async def test_try_enriched_retrieval_uses_covering_pass():
+    db = AsyncMock()
+    covered = _retrieval(
+        [_result(1, "We offer a full refund.", rerank_score=0.9)]
+    )
+    client = FakeLLMClient(reply="refund policy")
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(return_value=covered),
+    ) as run_mock:
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is the refund policy?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is covered
+    assert query == "refund policy"
+    assert run_mock.await_count == 1
+    assert run_mock.await_args.args[2] == "refund policy"
+
+
+async def test_try_enriched_retrieval_none_when_pass_does_not_cover():
+    db = AsyncMock()
+    bare = _retrieval(
+        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+    )
+    client = FakeLLMClient(reply="refund policy")
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(return_value=bare),
+    ):
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is the refund policy?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is None
+    assert query is None
+
+
+async def test_try_enriched_retrieval_no_retrieval_when_llm_unconfigured():
+    db = AsyncMock()
+    client = FakeLLMClient(reply="refund policy", configured=False)
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(),
+    ) as run_mock:
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is the refund policy?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is None
+    assert query is None
+    assert run_mock.await_count == 0
+
+
+async def test_try_enriched_retrieval_none_when_llm_fails():
+    db = AsyncMock()
+    client = FakeLLMClient(exc=LLMError("boom"))
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(),
+    ) as run_mock:
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is the refund policy?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is None
+    assert query is None
+    assert run_mock.await_count == 0

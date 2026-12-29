@@ -7,7 +7,11 @@ split the question. The question is split into sub-questions (at most
 fixed chunk budget, each gets its own coverage check, and the answer
 is the per-hop answers joined, with a citation per claim. The LLM
 never writes the answer: the answer comes only from the retrieved
-chunks and the entity graph.
+chunks and the entity graph. Enrichment on demand (Stage 5) rewrites
+a sub-question into a short search query with the LLM when its first
+retrieval pass does not cover it, and retrieves once more with the
+rewritten query; the answer still comes only from the retrieved
+chunks.
 
 A sub-question about people or roles also takes a graph hop: it
 follows the Stage 4 entity graph (PERSON nodes with has_role edges
@@ -52,6 +56,7 @@ from app.ask_core import (
     _named_entities,
     _route_for,
 )
+from app.enrichment import try_enriched_retrieval
 from app.graph_entities import ROLE_VOCABULARY
 from app.llm_client import LLMClient, LLMError, get_llm_client
 from app.models.schema import GraphEdge, GraphEntity, Page, PageChunk
@@ -365,6 +370,26 @@ async def run_multi_hop(
                     covered = True
                 route = "both"
 
+        # Enrichment on demand (Stage 5): a hop with no covering
+        # evidence retries once with an LLM-rewritten query. The
+        # answer still comes from the retrieved chunks only. The
+        # enrichment builds its own client from configuration; the
+        # decomposition client is not reused here.
+        enriched = False
+        enriched_query = None
+        if not covered:
+            enriched_retrieval, enriched_query = await try_enriched_retrieval(
+                db,
+                crawl_uuid,
+                sub_question,
+                MULTI_HOP_CHUNK_BUDGET,
+                use_reranker,
+            )
+            if enriched_retrieval is not None:
+                retrieval = enriched_retrieval
+                covered = True
+                enriched = True
+
         evidence = _evidence(retrieval)
         answer = _answer_text(retrieval, covered)
 
@@ -419,6 +444,8 @@ async def run_multi_hop(
                 "verdict": "answered" if covered else "not_stated",
                 "answer": answer,
                 "evidence": evidence,
+                "enriched": enriched,
+                "enriched_query": enriched_query,
                 "graph_people": [
                     {
                         "person": row.get("person"),
@@ -450,6 +477,7 @@ async def run_multi_hop(
         "verdict": verdict,
         "answer": combined_answer,
         "evidence": combined_evidence,
+        "enriched": any(hop["enriched"] for hop in hops),
         "retrieval_mode": (
             "hybrid" if "hybrid" in retrieval_modes else "bm25_only"
         ),
