@@ -48,7 +48,7 @@ from app.ask_core import (
     _named_entities,
     _route_for,
 )
-from app.enrichment import try_enriched_retrieval
+from app.enrichment import site_name_for_crawl, try_enriched_retrieval
 from app.multi_hop import run_multi_hop
 from app.retrieval import DEFAULT_LIMIT, MAX_LIMIT
 
@@ -72,12 +72,19 @@ async def ask(
     crawl_uuid = await _require_crawl(db, crawl_id)
     question = payload.question
 
+    # The site name is the crawl's target domain. It is looked up
+    # once and passed to the multi-hop and enrichment paths, so a
+    # rewrite may name the site to sharpen the search. The lookup
+    # never fails the ask: when it returns None the rewrite behaves
+    # as it does without a site name.
+    site_name = await site_name_for_crawl(db, crawl_uuid)
+
     # Multi-hop path: bounded decomposition into at most 3 hops, each
     # with its own retrieval, coverage check and citations, plus a
     # graph hop for people or role sub-questions.
     if payload.multi_hop:
         return await run_multi_hop(
-            db, crawl_uuid, question, payload.limit, True
+            db, crawl_uuid, question, payload.limit, True, site_name=site_name
         )
 
     entities = await _named_entities(question)
@@ -113,7 +120,7 @@ async def ask(
     enriched_query = None
     if not covered:
         enriched_retrieval, enriched_query = await try_enriched_retrieval(
-            db, crawl_uuid, question, payload.limit, True
+            db, crawl_uuid, question, payload.limit, True, site_name=site_name
         )
         if enriched_retrieval is not None:
             retrieval = enriched_retrieval
