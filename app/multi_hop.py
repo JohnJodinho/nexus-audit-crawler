@@ -233,7 +233,10 @@ async def graph_people(
                 chunk.c.id,
                 chunk.c.text,
                 page.c.canonical_url,
-                page.c.metadata_,
+                # The column key in the table is "metadata" (the DB
+                # column name), not "metadata_" (the Python attribute
+                # name). page.c.metadata_ raises AttributeError.
+                page.c["metadata"],
                 chunk.c.heading_path,
                 chunk.c.page_id,
             )
@@ -329,9 +332,12 @@ async def run_multi_hop(
     sub-question also takes a graph hop over the entity graph. The
     response carries one hop per sub-question, each with its own
     verdict, answer and evidence, plus the combined answer and
-    evidence.
+    evidence. It also carries llm_status, so a rate-limited LLM is
+    explicit (rate_limited with the retry-after) and never a silent
+    fallback to single-hop.
     """
-    sub_questions = await decompose_question(question, llm_client)
+    client = llm_client or get_llm_client()
+    sub_questions = await decompose_question(question, client)
     hops: list[dict[str, Any]] = []
     all_entities: list[dict[str, Any]] = []
     combined_evidence: list[dict[str, Any]] = []
@@ -379,8 +385,9 @@ async def run_multi_hop(
                 )
             except Exception as exc:  # noqa: BLE001 - a graph failure must not fail the hop
                 log.warning(
-                    "[MULTI_HOP] Graph hop failed for crawl %s: %s",
+                    "[MULTI_HOP] Graph hop failed for crawl %s: %s: %s",
                     str(crawl_uuid),
+                    type(exc).__name__,
                     exc,
                 )
                 graph_people_rows = []
@@ -455,4 +462,7 @@ async def run_multi_hop(
         ),
         "embeddings_available": embeddings_any,
         "reranked": reranked_any,
+        "llm_status": getattr(
+            client, "last_llm_status", {"status": "ok"}
+        ),
     }

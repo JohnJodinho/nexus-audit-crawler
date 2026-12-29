@@ -34,7 +34,7 @@ from app.multi_hop import (
 
 
 class FakeLLMClient:
-    """Stand-in for the OpenRouter client: returns a canned reply or raises."""
+    """Stand-in for the Groq client: returns a canned reply or raises."""
 
     def __init__(self, reply=None, exc=None, configured=True):
         self._reply = reply

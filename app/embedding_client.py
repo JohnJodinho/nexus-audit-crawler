@@ -45,6 +45,7 @@ EMBEDDING_MAX_BATCH = 8
 EMBEDDING_MAX_CHARS = 2048
 EMBEDDING_MAX_TOKENS = 512
 RERANK_MAX_CANDIDATES = 50
+RERANK_MAX_CHARS = 1200
 RETRY_STATUSES = (503, 504)
 MAX_RETRIES = 3
 
@@ -214,8 +215,14 @@ class EmbeddingClient:
     ) -> list[dict[str, Any]]:
         """Rerank up to 50 candidates, best first.
 
-        Returns a list of {"index": candidate index, "score": float}
-        sorted by score descending, cut to top_n when given.
+        Each candidate is truncated to RERANK_MAX_CHARS before it is
+        sent, because the reranker rejects a request when any
+        query-plus-document pair is over its 512-token limit, and a
+        chunk at the 512-token chunking limit plus the query is over
+        it. Only the rerank input is truncated; the stored chunk text
+        is unchanged. Returns a list of {"index": candidate index,
+        "score": float} sorted by score descending, cut to top_n
+        when given.
         """
         if not candidates:
             return []
@@ -224,12 +231,13 @@ class EmbeddingClient:
                 f"Reranker takes at most {RERANK_MAX_CANDIDATES} candidates, "
                 f"got {len(candidates)}."
             )
+        truncated = [text[:RERANK_MAX_CHARS] for text in candidates]
         data = await self._post(
             "/v1/rerank",
             {
                 "model": RERANK_MODEL,
                 "query": query,
-                "documents": candidates,
+                "documents": truncated,
             },
         )
         results = data.get("data") or []
