@@ -8,12 +8,15 @@ chunks. Every enrichment failure keeps the original result.
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.enrichment import (
     ENRICHED_QUERY_MAX_CHARS,
+    REWRITE_SYSTEM_PROMPT,
+    log as enrichment_log,
     rewrite_question,
     try_enriched_retrieval,
 )
@@ -29,6 +32,7 @@ class FakeLLMClient:
         self._configured = configured
         self.calls = 0
         self.last_max_tokens = None
+        self.last_messages = None
 
     @property
     def configured(self):
@@ -37,9 +41,33 @@ class FakeLLMClient:
     async def complete(self, messages, temperature=0.0, max_tokens=256):
         self.calls += 1
         self.last_max_tokens = max_tokens
+        self.last_messages = messages
         if self._exc is not None:
             raise self._exc
         return self._reply
+
+
+class _ListHandler(logging.Handler):
+    """Collects log records into a list, for asserting on log output."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@pytest.fixture
+def captured_enrichment_logs():
+    """Attach a list handler to the enrichment logger for one test."""
+    handler = _ListHandler()
+    handler.setLevel(logging.INFO)
+    enrichment_log.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        enrichment_log.removeHandler(handler)
 
 
 def _result(chunk_id, snippet, rerank_score=None):
@@ -121,6 +149,71 @@ async def test_rewrite_identical_to_question_returns_none():
         "how many courses are offered?", llm_client=client
     )
     assert rewritten is None
+
+
+async def test_rewrite_echo_without_question_mark_returns_none():
+    client = FakeLLMClient(reply="What is this business about")
+    rewritten = await rewrite_question(
+        "What is this business about?", llm_client=client
+    )
+    assert rewritten is None
+
+
+async def test_rewrite_prompt_asks_for_keywords_with_example():
+    client = FakeLLMClient(reply="business mission purpose")
+    rewritten = await rewrite_question(
+        "What is this business about?", llm_client=client
+    )
+    assert rewritten == "business mission purpose"
+    system_message = client.last_messages[0]["content"]
+    assert "keyword" in system_message
+    assert "drop question words" in system_message
+    assert "business mission purpose" in system_message
+    assert "Use only words and concepts from the question" not in system_message
+
+
+async def test_rewrite_success_logs_the_rewritten_query(
+    captured_enrichment_logs,
+):
+    client = FakeLLMClient(reply="business mission purpose")
+    rewritten = await rewrite_question(
+        "What is this business about?", llm_client=client
+    )
+    assert rewritten == "business mission purpose"
+    infos = [
+        r
+        for r in captured_enrichment_logs
+        if r.levelno == logging.INFO and "Rewrote question" in r.getMessage()
+    ]
+    assert len(infos) == 1
+    assert "business mission purpose" in infos[0].getMessage()
+
+
+async def test_non_covering_enriched_retrieval_logs(
+    captured_enrichment_logs,
+):
+    db = AsyncMock()
+    bare = _retrieval(
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
+    )
+    client = FakeLLMClient(reply="business mission purpose")
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(return_value=bare),
+    ):
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is this business about?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is None
+    assert query is None
+    infos = [
+        r
+        for r in captured_enrichment_logs
+        if r.levelno == logging.INFO and "did not cover" in r.getMessage()
+    ]
+    assert len(infos) == 1
+    assert "business mission purpose" in infos[0].getMessage()
 
 
 async def test_rewrite_takes_first_line():

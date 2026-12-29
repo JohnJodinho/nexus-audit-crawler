@@ -26,6 +26,7 @@ fails because the enrichment failed:
 from __future__ import annotations
 
 import logging
+import string
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +37,20 @@ from app.config import settings
 from app.llm_client import LLMClient, LLMError, get_llm_client
 
 log = logging.getLogger("audit_crawler.enrichment")
+
+# This logger is not wired through get_pipeline_logger, so its
+# effective level is the root default (WARNING) and INFO records are
+# dropped before they reach any handler. That hid the successful
+# rewrites in Render logs: only the warnings were visible, so a
+# rewrite that changed nothing left no trace. Attach a stderr
+# handler at INFO and switch propagation off, so each record is
+# emitted once, on stderr, where Render captures it.
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setLevel(logging.INFO)
+    log.addHandler(_handler)
+log.setLevel(logging.INFO)
+log.propagate = False
 
 # The rewrite token budget is ENRICHMENT_MAX_TOKENS in the settings,
 # code default 512. The rewrite is a short search query, so it needs
@@ -52,19 +67,33 @@ ENRICHED_QUERY_MAX_CHARS = 500
 
 # The instruction given to the LLM for rewriting. It asks for the
 # rewritten query only, so the reply can be used as a search query
-# without guessing. The LLM reads the question and rephrases it; it
-# never answers the question and never adds facts.
+# without guessing. The LLM reads the question, pulls out the key
+# nouns and concepts, drops the question words, and joins what is
+# left into a short keyword query; it never answers the question and
+# never adds facts. The old wording said "use only words and
+# concepts from the question", which left the model nothing to work
+# with on a broad question, so it echoed the question back instead
+# of rewriting it.
 REWRITE_SYSTEM_PROMPT = (
-    "You rewrite a question as a short search query, so a search can "
-    "find the page that answers it. Use only words and concepts from "
-    "the question. Do not answer the question. Do not add facts. "
-    "Return only the rewritten query, one line, nothing else."
+    "You rewrite a question as a short keyword search query, so a "
+    "search can find the page that answers it. Pull out the key nouns "
+    "and concepts, drop question words such as what, who, is, are, the, "
+    "this and and, and join what is left with spaces. Do not answer "
+    "the question. Do not add facts. Return only the rewritten query, "
+    "one line, nothing else. Example: 'What is this business about?' "
+    "becomes 'business mission purpose'."
 )
 
 
 def _normalise(text: str) -> str:
-    """Lowercased text with runs of whitespace collapsed to one space."""
-    return " ".join((text or "").split()).lower()
+    """Lowercased text with punctuation removed and whitespace collapsed.
+
+    Punctuation is stripped so an echo that differs from the question
+    only by a trailing question mark is still recognised as the
+    question again.
+    """
+    no_punct = "".join(ch for ch in (text or "") if ch not in string.punctuation)
+    return " ".join(no_punct.split()).lower()
 
 
 def _clean_rewrite(reply: str, question: str) -> str | None:
@@ -129,7 +158,7 @@ async def rewrite_question(
             "[ENRICHMENT] LLM reply was not a usable query, no enrichment."
         )
         return None
-    log.info("[ENRICHMENT] Rewrote question for search.")
+    log.info("[ENRICHMENT] Rewrote question for search: %s", rewritten)
     return rewritten
 
 
@@ -156,5 +185,13 @@ async def try_enriched_retrieval(
         db, crawl_uuid, enriched_query, limit, use_reranker
     )
     if not _covers(retrieval):
+        results = retrieval.get("results") or []
+        top_score = results[0].get("rerank_score") if results else None
+        log.info(
+            "[ENRICHMENT] Enriched retrieval did not cover, keeping "
+            "original result: query=%s top_score=%s",
+            enriched_query,
+            top_score,
+        )
         return None, None
     return retrieval, enriched_query
