@@ -32,15 +32,13 @@ from app.embedding_client import (
     EmbeddingAuthError,
     EmbeddingClient,
     EmbeddingError,
+    embed_chunks_with_fallback,
+    embed_one_chunk_with_fallback,
     strip_leading_article,
 )
 from app.models.schema import Page, PageChunk
 from app.persistence_worker import process_result_message
 from app.retrieval import fuse_bm25_vector, reciprocal_rank_fusion
-from scripts.backfill_chunks import (
-    _embed_chunks_with_fallback,
-    _embed_one_chunk,
-)
 
 LONG_PARA = " ".join(["word"] * 600)
 LONG_DOC = (
@@ -599,7 +597,7 @@ async def test_backfill_embed_fallback_truncates_over_long_chunk():
     # The fallback must embed it from truncated text, not lose the page.
     stub = _StubEmbedClient(limit=1800)
     chunks = [_fake_chunk("hello"), _fake_chunk("x" * 2032)]
-    vectors = await _embed_chunks_with_fallback(stub, chunks)
+    vectors = await embed_chunks_with_fallback(stub, chunks)
     assert len(vectors) == 2
     assert all(vector is not None and len(vector) == 768 for vector in vectors)
     assert 2032 in stub.seen_lengths
@@ -608,7 +606,7 @@ async def test_backfill_embed_fallback_truncates_over_long_chunk():
 
 async def test_backfill_embed_fallback_leaves_chunk_unembedded_when_still_too_long():
     stub = _StubEmbedClient(limit=0)
-    assert await _embed_one_chunk(stub, "x" * 2032) is None
+    assert await embed_one_chunk_with_fallback(stub, "x" * 2032) is None
 
 
 async def test_backfill_embed_fallback_raises_non_token_errors():
@@ -617,4 +615,4 @@ async def test_backfill_embed_fallback_raises_non_token_errors():
             raise EmbeddingAuthError("Embedding service rejected the API key (401).")
 
     with pytest.raises(EmbeddingAuthError):
-        await _embed_one_chunk(_AuthStub(), "hello")
+        await embed_one_chunk_with_fallback(_AuthStub(), "hello")

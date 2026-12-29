@@ -48,48 +48,9 @@ from sqlalchemy import delete, func, select
 
 from app.chunking import CHUNKER_VERSION, chunk_markdown
 from app.db.engine import close_engine, get_sessionmaker
+from app.embedding_client import embed_chunks_with_fallback
 from app.models.schema import Page, PageChunk
 from app.storage.appwrite_client import storage_client
-
-# Character lengths to retry an over-long chunk from, longest first.
-# The service limit is 2048 chars / 512 tokens, but a chunk at the
-# chunker's 512-token estimate can still be over the service's own
-# token count, so truncation has to go well under the char limit.
-_EMBED_TRUNCATION_LIMITS = (1600, 1200, 800)
-
-
-async def _embed_one_chunk(embed_client, text: str) -> list[float] | None:
-    """Embed one chunk, truncating only when the service says too long.
-
-    Returns None when every truncation is still rejected; other errors
-    (auth, service down) are raised, never silently swallowed.
-    """
-    try:
-        return (await embed_client.embed_documents([text]))[0]
-    except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
-        if "too_many_tokens" not in str(exc):
-            raise
-    for limit in _EMBED_TRUNCATION_LIMITS:
-        try:
-            return (await embed_client.embed_documents([text[:limit]]))[0]
-        except Exception as exc:  # noqa: BLE001 - only the too-long case is retried
-            if "too_many_tokens" not in str(exc):
-                raise
-    return None
-
-
-async def _embed_chunks_with_fallback(
-    embed_client, chunks
-) -> list[list[float] | None]:
-    """Embed a page's chunks one at a time.
-
-    The page-level call fails as a whole when one chunk is too long,
-    so a single over-long chunk must not lose the page's other chunks.
-    """
-    vectors: list[list[float] | None] = []
-    for chunk in chunks:
-        vectors.append(await _embed_one_chunk(embed_client, chunk.text))
-    return vectors
 
 
 async def main() -> int:
@@ -242,7 +203,7 @@ async def main() -> int:
                             f"({exc}); retrying chunk by chunk."
                         )
                         try:
-                            vectors = await _embed_chunks_with_fallback(
+                            vectors = await embed_chunks_with_fallback(
                                 embed_client, chunks
                             )
                         except Exception as fallback_exc:  # noqa: BLE001 - one bad page must not stop the run

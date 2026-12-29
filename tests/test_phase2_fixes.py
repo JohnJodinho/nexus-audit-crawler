@@ -891,6 +891,10 @@ async def test_consolidation_status_changed_carries_status():
     mock_failed_res.scalar_one.return_value = 0
     mock_dropped_res = MagicMock()
     mock_dropped_res.scalar_one.return_value = 1
+    # Auto-embed step: pages with unembedded chunks at the current
+    # chunker version, reported next to pages_processed.
+    mock_unembedded_res = MagicMock()
+    mock_unembedded_res.scalar_one.return_value = 0
     # N5: inventory_counts() aggregate runs after the dropped count.
     mock_inventory_res = MagicMock()
     mock_inventory_res.all.return_value = [("processed", None, 2)]
@@ -927,6 +931,7 @@ async def test_consolidation_status_changed_carries_status():
         mock_pages_res,
         mock_failed_res,
         mock_dropped_res,
+        mock_unembedded_res,
         mock_inventory_res,
         mock_contacts_res,
         mock_pages_data_res,
