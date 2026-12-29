@@ -13,6 +13,13 @@ is above the threshold (RERANK_RELEVANCE_THRESHOLD, code default
 enrichment runs only when the first pass did not cover, at most once
 per (sub-)question. There is no loop and no second rewrite.
 
+The rewrite may include the crawl's site name in the query. The
+name is the crawl's target domain, a fact about the crawl being
+asked about, not a fact the model invents: including it sharpens
+the search so a broad question about the site scores against the
+site's own pages. The answer still comes only from the retrieved
+chunks; the site name never enters the answer.
+
 Every failure falls back to the original result, so the ask never
 fails because the enrichment failed:
 - The LLM is not configured: no request is made, no enrichment.
@@ -29,12 +36,14 @@ import logging
 import string
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes.retrieval import run_retrieval
 from app.ask_core import _covers
 from app.config import settings
 from app.llm_client import LLMClient, LLMError, get_llm_client
+from app.models.schema import Crawl
 
 log = logging.getLogger("audit_crawler.enrichment")
 
@@ -85,6 +94,57 @@ REWRITE_SYSTEM_PROMPT = (
 )
 
 
+def _rewrite_system_prompt(site_name: str | None) -> str:
+    """The rewrite instruction, naming the site when one is known.
+
+    The site name is a fact about the crawl being asked about, not
+    something the model invents: it may include the name in the
+    rewritten query to sharpen the search, and nothing else may be
+    added. The answer still comes only from the retrieved chunks.
+    Without a site name the prompt is REWRITE_SYSTEM_PROMPT
+    unchanged.
+    """
+    name = (site_name or "").strip()
+    if not name:
+        return REWRITE_SYSTEM_PROMPT
+    return (
+        "You rewrite a question as a short keyword search query, so a "
+        "search can find the page that answers it. Pull out the key nouns "
+        "and concepts, drop question words such as what, who, is, are, the, "
+        "this and and, and join what is left with spaces. Do not answer "
+        "the question. Do not add facts. The site this question is "
+        f"about is called {name}, and you may include that name in the "
+        "rewritten query to sharpen the search. Return only the "
+        "rewritten query, one line, nothing else. Example: 'What is "
+        f"this business about?' becomes '{name} business mission "
+        "purpose'."
+    )
+
+
+async def site_name_for_crawl(db: AsyncSession, crawl_uuid) -> str | None:
+    """The site name for a crawl, or None when it cannot be read.
+
+    The name is the crawl's target domain, with a leading www.
+    stripped. The ask never fails because this lookup failed: any
+    error returns None, and the rewrite then behaves as it does
+    without a site name.
+    """
+    try:
+        domain = (
+            await db.execute(
+                select(Crawl.target_domain).where(Crawl.id == crawl_uuid)
+            )
+        ).scalar_one_or_none()
+    except Exception:  # noqa: BLE001 - a lookup failure must not fail the ask
+        return None
+    if not domain:
+        return None
+    name = str(domain).strip()
+    if name.lower().startswith("www."):
+        name = name[4:]
+    return name or None
+
+
 def _normalise(text: str) -> str:
     """Lowercased text with punctuation removed and whitespace collapsed.
 
@@ -122,7 +182,9 @@ def _clean_rewrite(reply: str, question: str) -> str | None:
 
 
 async def rewrite_question(
-    question: str, llm_client: LLMClient | None = None
+    question: str,
+    llm_client: LLMClient | None = None,
+    site_name: str | None = None,
 ) -> str | None:
     """Rewrite a question as a short search query with the LLM.
 
@@ -130,7 +192,9 @@ async def rewrite_question(
     available: the LLM is not configured, the call fails, or the
     reply is empty, repeats the question, or is too long. The caller
     then keeps the original result; the ask never fails because the
-    rewrite failed.
+    rewrite failed. When a site name is given, the prompt says the
+    model may include it in the query to sharpen the search; without
+    one the rewrite behaves as before.
     """
     if not (question or "").strip():
         return None
@@ -143,7 +207,7 @@ async def rewrite_question(
     try:
         reply = await client.complete(
             [
-                {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
+                {"role": "system", "content": _rewrite_system_prompt(site_name)},
                 {"role": "user", "content": question},
             ],
             temperature=0.0,
@@ -169,6 +233,7 @@ async def try_enriched_retrieval(
     limit: int,
     use_reranker: bool = True,
     llm_client: LLMClient | None = None,
+    site_name: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """One enriched retrieval pass, or (None, None) when it does not cover.
 
@@ -176,9 +241,11 @@ async def try_enriched_retrieval(
     rewritten query. Returns the enriched retrieval and the rewritten
     query only when the enriched pass covers the question. Otherwise
     returns (None, None) and the caller keeps the original result.
-    At most one rewrite and one extra retrieval per call.
+    At most one rewrite and one extra retrieval per call. When a
+    site name is given it is passed to the rewrite, so the query may
+    include the name of the site being asked about.
     """
-    enriched_query = await rewrite_question(question, llm_client)
+    enriched_query = await rewrite_question(question, llm_client, site_name)
     if enriched_query is None:
         return None, None
     retrieval = await run_retrieval(

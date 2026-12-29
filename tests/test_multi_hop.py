@@ -570,3 +570,51 @@ async def test_multi_hop_hop_enriched_when_uncovered(mock_db_session):
     assert result["hops"][0]["enriched"] is True
     assert result["hops"][0]["enriched_query"] == "refund policy"
     assert result["hops"][0]["answer"] == "We offer a full refund within 30 days."
+
+
+async def test_multi_hop_enriched_query_names_the_site(mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    bare = _retrieval(
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
+    )
+    enriched = _retrieval(
+        [_result(2, "ZIT is a technology institute.", rerank_score=6.9)]
+    )
+    ner = AsyncMock(return_value=[])
+    with (
+        patch("app.multi_hop._named_entities", new=ner),
+        patch(
+            "app.multi_hop.run_retrieval",
+            new=AsyncMock(return_value=bare),
+        ),
+        patch(
+            "app.enrichment.run_retrieval",
+            new=AsyncMock(return_value=enriched),
+        ),
+        patch(
+            "app.multi_hop.graph_people",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch(
+            "app.enrichment.get_llm_client",
+            return_value=FakeLLMClient(
+                reply="zibeh.ng business mission purpose"
+            ),
+        ),
+    ):
+        result = await run_multi_hop(
+            mock_db_session,
+            crawl_uuid,
+            "What is this business about?",
+            10,
+            llm_client=_fake_split(["What is this business about?"]),
+            site_name="zibeh.ng",
+        )
+    assert result["verdict"] == "answered"
+    assert result["enriched"] is True
+    assert len(result["hops"]) == 1
+    assert result["hops"][0]["enriched"] is True
+    assert (
+        result["hops"][0]["enriched_query"]
+        == "zibeh.ng business mission purpose"
+    )

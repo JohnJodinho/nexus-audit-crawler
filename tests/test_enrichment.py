@@ -18,6 +18,7 @@ from app.enrichment import (
     REWRITE_SYSTEM_PROMPT,
     log as enrichment_log,
     rewrite_question,
+    site_name_for_crawl,
     try_enriched_retrieval,
 )
 from app.llm_client import LLMError
@@ -172,6 +173,41 @@ async def test_rewrite_prompt_asks_for_keywords_with_example():
     assert "Use only words and concepts from the question" not in system_message
 
 
+async def test_rewrite_with_site_name_names_the_site_in_the_prompt():
+    client = FakeLLMClient(reply="zibeh.ng business mission purpose")
+    rewritten = await rewrite_question(
+        "What is this business about?",
+        llm_client=client,
+        site_name="zibeh.ng",
+    )
+    assert rewritten == "zibeh.ng business mission purpose"
+    system_message = client.last_messages[0]["content"]
+    assert "zibeh.ng" in system_message
+    assert "may include that name" in system_message
+    assert "zibeh.ng business mission purpose" in system_message
+    assert "Do not add facts" in system_message
+    assert "Do not answer the question" in system_message
+
+
+async def test_rewrite_without_site_name_uses_base_prompt():
+    client = FakeLLMClient(reply="business mission purpose")
+    rewritten = await rewrite_question(
+        "What is this business about?", llm_client=client
+    )
+    assert rewritten == "business mission purpose"
+    assert client.last_messages[0]["content"] == REWRITE_SYSTEM_PROMPT
+
+
+async def test_rewrite_echo_still_rejected_with_site_name():
+    client = FakeLLMClient(reply="What is this business about")
+    rewritten = await rewrite_question(
+        "What is this business about?",
+        llm_client=client,
+        site_name="zibeh.ng",
+    )
+    assert rewritten is None
+
+
 async def test_rewrite_success_logs_the_rewritten_query(
     captured_enrichment_logs,
 ):
@@ -307,3 +343,61 @@ async def test_try_enriched_retrieval_none_when_llm_fails():
     assert retrieval is None
     assert query is None
     assert run_mock.await_count == 0
+
+
+async def test_try_enriched_retrieval_passes_site_name_to_rewrite():
+    db = AsyncMock()
+    covered = _retrieval(
+        [_result(1, "We offer a full refund.", rerank_score=0.9)]
+    )
+    client = FakeLLMClient(reply="zibeh.ng refund policy")
+    with patch(
+        "app.enrichment.run_retrieval",
+        new=AsyncMock(return_value=covered),
+    ):
+        retrieval, query = await try_enriched_retrieval(
+            db,
+            "crawl-id",
+            "What is the refund policy?",
+            10,
+            True,
+            llm_client=client,
+            site_name="zibeh.ng",
+        )
+    assert retrieval is covered
+    assert query == "zibeh.ng refund policy"
+    assert "zibeh.ng" in client.last_messages[0]["content"]
+
+
+class _FakeScalarResult:
+    """A stand-in for a SQLAlchemy result with one scalar value."""
+
+    def __init__(self, value):
+        self._value = value
+
+    def scalar_one_or_none(self):
+        return self._value
+
+
+async def test_site_name_for_crawl_returns_domain():
+    db = AsyncMock()
+    db.execute.return_value = _FakeScalarResult("zibeh.ng")
+    assert await site_name_for_crawl(db, "crawl-id") == "zibeh.ng"
+
+
+async def test_site_name_for_crawl_strips_www():
+    db = AsyncMock()
+    db.execute.return_value = _FakeScalarResult("www.zibeh.ng")
+    assert await site_name_for_crawl(db, "crawl-id") == "zibeh.ng"
+
+
+async def test_site_name_for_crawl_none_when_missing():
+    db = AsyncMock()
+    db.execute.return_value = _FakeScalarResult(None)
+    assert await site_name_for_crawl(db, "crawl-id") is None
+
+
+async def test_site_name_for_crawl_none_when_db_fails():
+    db = AsyncMock()
+    db.execute.side_effect = Exception("boom")
+    assert await site_name_for_crawl(db, "crawl-id") is None

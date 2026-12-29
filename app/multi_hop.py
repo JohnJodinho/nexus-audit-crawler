@@ -327,6 +327,7 @@ async def run_multi_hop(
     limit: int,
     use_reranker: bool = True,
     llm_client: LLMClient | None = None,
+    site_name: str | None = None,
 ) -> dict[str, Any]:
     """Answer a question by bounded decomposition into at most 3 hops.
 
@@ -339,7 +340,10 @@ async def run_multi_hop(
     verdict, answer and evidence, plus the combined answer and
     evidence. It also carries llm_status, so a rate-limited LLM is
     explicit (rate_limited with the retry-after) and never a silent
-    fallback to single-hop.
+    fallback to single-hop. When a site name is given it is passed
+    to the enrichment rewrite, so a hop that does not cover may be
+    retried with a query naming the site being asked about; without
+    one the rewrite behaves as before.
     """
     client = llm_client or get_llm_client()
     sub_questions = await decompose_question(question, client)
@@ -380,7 +384,8 @@ async def run_multi_hop(
         # evidence retries once with an LLM-rewritten query. The
         # answer still comes from the retrieved chunks only. The
         # enrichment builds its own client from configuration; the
-        # decomposition client is not reused here.
+        # decomposition client is not reused here. The site name is
+        # passed through, so the rewritten query may name the site.
         enriched = False
         enriched_query = None
         if not covered:
@@ -390,6 +395,7 @@ async def run_multi_hop(
                 sub_question,
                 MULTI_HOP_CHUNK_BUDGET,
                 use_reranker,
+                site_name=site_name,
             )
             if enriched_retrieval is not None:
                 retrieval = enriched_retrieval
