@@ -26,6 +26,7 @@ from app.api.routes.ask import (
     _route_for,
 )
 from app.embedding_client import EmbeddingError
+from app.llm_client import LLMError
 from app.models.schema import Page, PageChunk
 
 
@@ -305,3 +306,99 @@ async def test_ask_unknown_crawl_is_404(client, mock_db_session):
         f"/api/crawls/{crawl_uuid}/ask", json={"question": "What is this?"}
     )
     assert resp.status_code == 404
+
+
+class _FakeLLMClient:
+    """Stand-in for the OpenRouter client: returns a canned reply or raises."""
+
+    def __init__(self, reply=None, exc=None, configured=True):
+        self._reply = reply
+        self._exc = exc
+        self._configured = configured
+
+    @property
+    def configured(self):
+        return self._configured
+
+    async def complete(self, messages, temperature=0.0, max_tokens=256):
+        if self._exc is not None:
+            raise self._exc
+        return self._reply
+
+
+async def test_ask_enriches_when_first_pass_uncovered(client, mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
+    bare = _retrieval(
+        [_result(1, "Unrelated text about something else.", rerank_score=-1.2)]
+    )
+    enriched = _retrieval(
+        [_result(2, "We offer a full refund within 30 days.", rerank_score=0.8)]
+    )
+    ner_patches = _patch_ner([])
+    with (
+        ner_patches[0],
+        ner_patches[1],
+        patch(
+            "app.api.routes.ask.run_retrieval",
+            new=AsyncMock(return_value=bare),
+        ),
+        patch(
+            "app.enrichment.run_retrieval",
+            new=AsyncMock(return_value=enriched),
+        ) as enriched_run_mock,
+        patch(
+            "app.enrichment.get_llm_client",
+            return_value=_FakeLLMClient(reply="refund policy"),
+        ),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/ask",
+            json={"question": "What is the refund policy?", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["answered"] is True
+    assert body["verdict"] == "answered"
+    assert body["answer"] == "We offer a full refund within 30 days."
+    assert body["enriched"] is True
+    assert body["enriched_query"] == "refund policy"
+    assert enriched_run_mock.await_count == 1
+    assert enriched_run_mock.await_args.args[2] == "refund policy"
+
+
+async def test_ask_no_enrichment_when_llm_fails(client, mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
+    bare = _retrieval(
+        [_result(1, "Unrelated text about something else.", rerank_score=-1.2)]
+    )
+    ner_patches = _patch_ner([])
+    with (
+        ner_patches[0],
+        ner_patches[1],
+        patch(
+            "app.api.routes.ask.run_retrieval",
+            new=AsyncMock(return_value=bare),
+        ),
+        patch(
+            "app.enrichment.run_retrieval",
+            new=AsyncMock(),
+        ) as enriched_run_mock,
+        patch(
+            "app.enrichment.get_llm_client",
+            return_value=_FakeLLMClient(exc=LLMError("boom")),
+        ),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/ask",
+            json={"question": "What is the refund policy?", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["answered"] is False
+    assert body["verdict"] == "not_stated"
+    assert body["answer"] == NOT_STATED_ANSWER
+    assert body["enriched"] is False
+    assert body["enriched_query"] is None
+    assert enriched_run_mock.await_count == 0

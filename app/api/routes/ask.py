@@ -5,7 +5,10 @@ about a crawled site from the retrieved chunks only, with source pages
 and citations. The answer is the most relevant retrieved chunk, and
 "The site does not say" is a valid answer when the retrieved evidence
 does not cover the question. The single-question path makes no LLM
-call. With multi_hop: true the LLM is used only to split the question
+call, except for enrichment on demand (Stage 5): when the first
+retrieval pass does not cover the question, the LLM rewrites it
+into a short search query and retrieval runs once more with the
+rewritten query. With multi_hop: true the LLM is used only to split the question
 into sub-questions; it never writes the answer, which still comes
 only from the retrieved chunks and the entity graph.
 
@@ -45,6 +48,7 @@ from app.ask_core import (
     _named_entities,
     _route_for,
 )
+from app.enrichment import try_enriched_retrieval
 from app.multi_hop import run_multi_hop
 from app.retrieval import DEFAULT_LIMIT, MAX_LIMIT
 
@@ -102,6 +106,20 @@ async def ask(
                 covered = True
             route = "both"
 
+    # Enrichment on demand (Stage 5): a route with no covering
+    # evidence retries once with an LLM-rewritten query. The answer
+    # still comes from the retrieved chunks only.
+    enriched = False
+    enriched_query = None
+    if not covered:
+        enriched_retrieval, enriched_query = await try_enriched_retrieval(
+            db, crawl_uuid, question, payload.limit, True
+        )
+        if enriched_retrieval is not None:
+            retrieval = enriched_retrieval
+            covered = True
+            enriched = True
+
     evidence = _evidence(retrieval)
     return {
         "question": question,
@@ -114,6 +132,8 @@ async def ask(
         "verdict": "answered" if covered else "not_stated",
         "answer": _answer_text(retrieval, covered),
         "evidence": evidence,
+        "enriched": enriched,
+        "enriched_query": enriched_query,
         "retrieval_mode": retrieval.get("retrieval_mode"),
         "embeddings_available": retrieval.get("embeddings_available"),
         "reranked": retrieval.get("reranked"),

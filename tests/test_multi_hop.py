@@ -525,3 +525,48 @@ async def test_ask_multi_hop_flag_returns_multi_hop_shape(
     assert body["route"] == "multi_hop"
     assert len(body["hops"]) == 1
     assert body["hops"][0]["sub_question"] == "What is this business about"
+
+
+async def test_multi_hop_hop_enriched_when_uncovered(mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    bare = _retrieval(
+        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+    )
+    enriched = _retrieval(
+        [_result(2, "We offer a full refund within 30 days.", rerank_score=0.8)]
+    )
+    ner = AsyncMock(return_value=[])
+    with (
+        patch("app.multi_hop._named_entities", new=ner),
+        patch(
+            "app.multi_hop.run_retrieval",
+            new=AsyncMock(return_value=bare),
+        ),
+        patch(
+            "app.enrichment.run_retrieval",
+            new=AsyncMock(return_value=enriched),
+        ),
+        patch(
+            "app.multi_hop.graph_people",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch(
+            "app.enrichment.get_llm_client",
+            return_value=FakeLLMClient(reply="refund policy"),
+        ),
+    ):
+        result = await run_multi_hop(
+            mock_db_session,
+            crawl_uuid,
+            "What is the refund policy?",
+            10,
+            llm_client=_fake_split(["What is the refund policy?"]),
+        )
+    assert result["verdict"] == "answered"
+    assert result["answered"] is True
+    assert result["enriched"] is True
+    assert len(result["hops"]) == 1
+    assert result["hops"][0]["answered"] is True
+    assert result["hops"][0]["enriched"] is True
+    assert result["hops"][0]["enriched_query"] == "refund policy"
+    assert result["hops"][0]["answer"] == "We offer a full refund within 30 days."
