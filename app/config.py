@@ -59,6 +59,13 @@ class Settings(BaseSettings):
     API_OPERATOR_USERNAME: str = ""
     API_OPERATOR_PASSWORD_HASH: str = ""
     API_TOKEN_SECRET: str = ""
+    # Long-lived evaluation token for the golden-question runs.
+    # Accepted only as a bearer token on the retrieve and search
+    # endpoints (see app/api/auth.py). Valid for 48 hours from
+    # 29 Dec 2026; remove or rotate it after the evaluation window.
+    # It is a secret and comes from the environment only, never
+    # hard-coded. Empty means no evaluation token is configured.
+    NEXUS_EVAL_TOKEN: str = ""
     API_CORS_ORIGINS: str = (
         "https://console.jouledynamics.me,"
         "http://localhost:5173,"

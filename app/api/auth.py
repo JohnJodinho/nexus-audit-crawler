@@ -24,6 +24,10 @@ _TOKEN_ALGORITHM = "HS256"
 _TOKEN_ISSUER = "nexus-audit-crawler-api"
 _TOKEN_AUDIENCE = "nexus-management-console"
 ACCESS_TOKEN_TTL_SECONDS = 3600
+# The long-lived evaluation token is accepted only on these two
+# read-only query endpoints. Every other authenticated route still
+# requires a FastAPI-issued JWT operator token.
+_EVAL_TOKEN_PATH_SUFFIXES = ("/retrieve", "/search")
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
@@ -179,15 +183,47 @@ def _operator_principal(claims: dict[str, Any], configured_username: str) -> Pri
     return Principal(subject=subject)
 
 
+def _evaluation_principal(token: str, request: Request) -> Principal | None:
+    """Return an evaluation principal when the long-lived token matches.
+
+    The evaluation token (``NEXUS_EVAL_TOKEN``) is a single random
+    value set in the environment for the golden-question runs. It is
+    valid for 48 hours from 29 Dec 2026 and must be removed or rotated
+    after the evaluation window. It is accepted only on the retrieve
+    and search endpoints, and only by constant-time comparison against
+    the configured value. An unset or empty value never matches.
+    """
+    eval_token = settings.NEXUS_EVAL_TOKEN
+    if not eval_token or not token:
+        return None
+    path = request.url.path
+    if not path.endswith(_EVAL_TOKEN_PATH_SUFFIXES):
+        return None
+    if not hmac.compare_digest(token, eval_token):
+        return None
+    return Principal(subject="evaluation", actor_type="evaluation")
+
+
 async def require_authenticated_principal(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> Principal:
-    """Verify a FastAPI-issued bearer token and attach its operator principal."""
+    """Verify a FastAPI-issued bearer token and attach its operator principal.
+
+    The long-lived evaluation token is also accepted, but only on the
+    retrieve and search endpoints. The JWT operator path is unchanged:
+    every other route, and any bearer value that is not the configured
+    evaluation token, still goes through the same JWT verification.
+    """
     token = credentials.credentials if credentials and credentials.scheme.lower(
     ) == "bearer" else None
     if token is None:
         raise _unauthorized()
+
+    evaluation = _evaluation_principal(token, request)
+    if evaluation is not None:
+        request.state.principal = evaluation
+        return evaluation
 
     configured_username, claims = _verified_claims(token)
     principal = _operator_principal(claims, configured_username)
