@@ -20,11 +20,12 @@ finds no covering evidence, the endpoint retries once with the entity
 name appended to the query and the route becomes both.
 
 The coverage gate is a fixed threshold: a reranked top chunk counts as
-covering the question when its rerank score is above zero. When the
-retriever is not reranking (BM25-only mode), any returned chunk counts
-as covering, because BM25 only returns chunks that matched the query
-terms. This threshold is fixed and explicit; it is not tuned per
-question.
+covering the question when its rerank score is above the threshold
+(RERANK_RELEVANCE_THRESHOLD in the environment, code default -4.0,
+measured live 29 Dec 2026). When the retriever is not reranking
+(BM25-only mode), any returned chunk counts as covering, because BM25
+only returns chunks that matched the query terms. This threshold is
+fixed and explicit; it is not tuned per question.
 """
 
 from __future__ import annotations
@@ -41,7 +42,6 @@ from app.api.routes.inspection import _require_crawl
 from app.api.routes.retrieval import run_retrieval
 from app.ask_core import (
     NOT_STATED_ANSWER,
-    RERANK_RELEVANCE_THRESHOLD,
     _answer_text,
     _covers,
     _evidence,

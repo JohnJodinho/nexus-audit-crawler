@@ -133,13 +133,26 @@ def test_route_for_no_entity_is_global():
     assert _route_for([]) == "global"
 
 
-def test_covers_needs_positive_rerank_score():
+def test_covers_needs_rerank_score_above_threshold():
     covered = _retrieval([_result(1, "We offer 45 courses.", rerank_score=0.9)])
     assert _covers(covered) is True
-    bare = _retrieval([_result(1, "Unrelated text.", rerank_score=-1.2)])
+    bare = _retrieval([_result(1, "Unrelated text.", rerank_score=-10.5)])
     assert _covers(bare) is False
     empty = _retrieval([], reranked=True)
     assert _covers(empty) is False
+
+
+def test_covers_threshold_boundary():
+    just_above = _retrieval([_result(1, "Marginal text.", rerank_score=-3.9)])
+    assert _covers(just_above) is True
+    at_threshold = _retrieval([_result(1, "Marginal text.", rerank_score=-4.0)])
+    assert _covers(at_threshold) is False
+
+
+def test_rerank_threshold_default_is_measured_value():
+    from app.config import Settings
+
+    assert Settings().RERANK_RELEVANCE_THRESHOLD == -4.0
 
 
 def test_covers_bm25_only_counts_any_result():
@@ -215,7 +228,7 @@ async def test_ask_not_stated_when_no_covering_chunk(client, mock_db_session):
     crawl_uuid = uuid.uuid4()
     mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
     retrieval = _retrieval(
-        [_result(1, "Unrelated text about something else.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text about something else.", rerank_score=-10.5)]
     )
     ner_patches = _patch_ner([])
     with (
@@ -242,7 +255,7 @@ async def test_ask_fallback_to_both_when_local_uncovered(client, mock_db_session
     crawl_uuid = uuid.uuid4()
     mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
     bare = _retrieval(
-        [_result(1, "Unrelated text.", rerank_score=-0.5)]
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
     )
     focused = _retrieval(
         [_result(2, "ZIT partners with GIZ and SMEDAN.", rerank_score=0.7)]
@@ -330,7 +343,7 @@ async def test_ask_enriches_when_first_pass_uncovered(client, mock_db_session):
     crawl_uuid = uuid.uuid4()
     mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
     bare = _retrieval(
-        [_result(1, "Unrelated text about something else.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text about something else.", rerank_score=-10.5)]
     )
     enriched = _retrieval(
         [_result(2, "We offer a full refund within 30 days.", rerank_score=0.8)]
@@ -371,7 +384,7 @@ async def test_ask_no_enrichment_when_llm_fails(client, mock_db_session):
     crawl_uuid = uuid.uuid4()
     mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
     bare = _retrieval(
-        [_result(1, "Unrelated text about something else.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text about something else.", rerank_score=-10.5)]
     )
     ner_patches = _patch_ner([])
     with (

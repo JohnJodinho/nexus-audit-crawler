@@ -34,7 +34,8 @@ Fixed gates, explicit and never tuned per question:
   of evidence in total.
 - The coverage gate is the same as the ask endpoint: a reranked top
   chunk covers the sub-question when its cross-encoder score is
-  above zero; in BM25-only mode any returned chunk counts.
+  above the threshold (RERANK_RELEVANCE_THRESHOLD, code default
+  -4.0); in BM25-only mode any returned chunk counts.
 """
 
 from __future__ import annotations
@@ -49,7 +50,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.routes.retrieval import run_retrieval
 from app.ask_core import (
     NOT_STATED_ANSWER,
-    RERANK_RELEVANCE_THRESHOLD,
     _answer_text,
     _covers,
     _evidence,

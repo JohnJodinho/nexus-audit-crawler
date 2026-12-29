@@ -158,7 +158,7 @@ async def test_try_enriched_retrieval_uses_covering_pass():
 async def test_try_enriched_retrieval_none_when_pass_does_not_cover():
     db = AsyncMock()
     bare = _retrieval(
-        [_result(1, "Unrelated text.", rerank_score=-1.2)]
+        [_result(1, "Unrelated text.", rerank_score=-10.5)]
     )
     client = FakeLLMClient(reply="refund policy")
     with patch(
