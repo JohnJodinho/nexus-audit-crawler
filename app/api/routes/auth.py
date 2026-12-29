@@ -34,7 +34,7 @@ class LoginRequest(BaseModel):
 
 
 class LoginResponse(BaseModel):
-    """Short-lived bearer token returned after successful login."""
+    """48-hour bearer token returned after successful login."""
 
     access_token: str
     token_type: Literal["bearer"] = "bearer"

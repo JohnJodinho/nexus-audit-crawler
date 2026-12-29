@@ -1,4 +1,4 @@
-"""First-party password verification and short-lived API token validation."""
+"""First-party password verification and 48-hour API token validation."""
 
 from __future__ import annotations
 
@@ -23,7 +23,12 @@ log = logging.getLogger("audit_crawler.api.auth")
 _TOKEN_ALGORITHM = "HS256"
 _TOKEN_ISSUER = "nexus-audit-crawler-api"
 _TOKEN_AUDIENCE = "nexus-management-console"
-ACCESS_TOKEN_TTL_SECONDS = 3600
+# Operator tokens last 48 hours, app wide, for every route behind
+# require_authenticated_principal. Decided by John 29 Dec 2026:
+# auth for guarded API endpoints uses a 48-hour token, not just for
+# testing and validation. The separate NEXUS_EVAL_TOKEN stays as the
+# machine-to-machine credential for the golden-question runs.
+ACCESS_TOKEN_TTL_SECONDS = 172800
 # The long-lived evaluation token is accepted only on these three
 # read-only query endpoints. Every other authenticated route still
 # requires a FastAPI-issued JWT operator token.
@@ -134,7 +139,7 @@ def verify_operator_credentials(username: str, password: str) -> str | None:
 
 
 def issue_access_token(subject: str) -> str:
-    """Sign a short-lived access token for the configured operator."""
+    """Sign a 48-hour access token for the configured operator."""
     _, _, token_secret = _configured_credentials()
     now = datetime.datetime.now(datetime.UTC)
     return jwt.encode(
