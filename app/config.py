@@ -154,6 +154,22 @@ class Settings(BaseSettings):
     ENRICHMENT_MAX_TOKENS: int = 512
 
     # -----------------------------------------------------------------------
+    # Observability: Langfuse tracing and OpenTelemetry (Stage 2)
+    # -----------------------------------------------------------------------
+    # Langfuse is the store for model-call traces: every LLM,
+    # embedding, rerank and NER call is recorded there with its
+    # model, inputs, outputs, latency, tokens and status. The keys
+    # come from the environment only, never hard-coded. The secret
+    # key is never printed or logged. When either key is empty,
+    # tracing is off and every tracing call is a no-op, so the API
+    # works exactly as before. TRACING_ENABLED lets tracing be
+    # switched off without removing the keys.
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_BASE_URL: str = "https://cloud.langfuse.com"
+    TRACING_ENABLED: bool = True
+
+    # -----------------------------------------------------------------------
     # Audit & Screenshot Settings (Phase 3 & 4)
     # -----------------------------------------------------------------------
     SCREENSHOT_ENABLED: bool = False

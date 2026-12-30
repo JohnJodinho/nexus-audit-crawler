@@ -212,6 +212,7 @@ async def rewrite_question(
             ],
             temperature=0.0,
             max_tokens=settings.ENRICHMENT_MAX_TOKENS,
+            purpose="rewrite",
         )
     except LLMError as exc:
         log.warning("[ENRICHMENT] LLM rewrite failed, no enrichment: %s", exc)

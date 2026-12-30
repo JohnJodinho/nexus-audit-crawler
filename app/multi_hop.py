@@ -60,6 +60,7 @@ from app.enrichment import try_enriched_retrieval
 from app.graph_entities import ROLE_VOCABULARY
 from app.llm_client import LLMClient, LLMError, get_llm_client
 from app.models.schema import GraphEdge, GraphEntity, Page, PageChunk
+from app.tracing import current_trace_id
 
 log = logging.getLogger("audit_crawler.multi_hop")
 
@@ -173,6 +174,7 @@ async def decompose_question(
             ],
             temperature=0.0,
             max_tokens=256,
+            purpose="decompose",
         )
     except LLMError as exc:
         log.warning(
@@ -482,6 +484,7 @@ async def run_multi_hop(
     return {
         "question": question,
         "crawl_id": str(crawl_uuid),
+        "trace_id": current_trace_id(),
         "multi_hop": True,
         "route": "multi_hop",
         "named_entities": all_entities,

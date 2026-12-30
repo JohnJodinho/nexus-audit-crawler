@@ -51,6 +51,7 @@ from app.ask_core import (
 from app.enrichment import site_name_for_crawl, try_enriched_retrieval
 from app.multi_hop import run_multi_hop
 from app.retrieval import DEFAULT_LIMIT, MAX_LIMIT
+from app.tracing import current_trace_id
 
 log = logging.getLogger("audit_crawler.ask")
 
@@ -131,6 +132,7 @@ async def ask(
     return {
         "question": question,
         "crawl_id": crawl_id,
+        "trace_id": current_trace_id(),
         "route": route,
         "named_entities": [
             {"text": e.get("text"), "label": e.get("label")} for e in entities
