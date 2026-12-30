@@ -264,7 +264,7 @@ def record_generation(
         meta["status"] = status
         if reason:
             meta["reason_code"] = reason
-        client.start_observation(
+        observation = client.start_observation(
             trace_context={"trace_id": trace_id},
             name=name,
             as_type="generation",
@@ -276,6 +276,14 @@ def record_generation(
             level="ERROR" if status != "ok" else "DEFAULT",
             status_message=reason if status != "ok" else None,
         )
+        # The Langfuse v5 SDK returns an observation that must be ended
+        # with .end() before its span is exported. Without the end call
+        # the span stays open and no generation ever lands in Langfuse.
+        if observation is not None:
+            try:
+                observation.end()
+            except Exception:  # noqa: BLE001 - a failing end must not break the caller
+                pass
     except Exception:  # noqa: BLE001 - tracing must never break the caller
         log.debug("[TRACING] record_generation failed, dropped.", exc_info=True)
 
