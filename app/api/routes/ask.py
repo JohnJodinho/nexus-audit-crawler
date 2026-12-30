@@ -51,7 +51,7 @@ from app.ask_core import (
 from app.enrichment import site_name_for_crawl, try_enriched_retrieval
 from app.multi_hop import run_multi_hop
 from app.retrieval import DEFAULT_LIMIT, MAX_LIMIT
-from app.tracing import current_trace_id
+from app.tracing import current_trace_id, trace_span
 
 log = logging.getLogger("audit_crawler.ask")
 
@@ -80,19 +80,37 @@ async def ask(
     # as it does without a site name.
     site_name = await site_name_for_crawl(db, crawl_uuid)
 
-    # Multi-hop path: bounded decomposition into at most 3 hops, each
-    # with its own retrieval, coverage check and citations, plus a
-    # graph hop for people or role sub-questions.
-    if payload.multi_hop:
-        return await run_multi_hop(
-            db, crawl_uuid, question, payload.limit, True, site_name=site_name
+    # One span for the ask layer, so the retrieval, enrichment and
+    # multi-hop spans nest under it in the request trace.
+    with trace_span(
+        "ask", {"crawl_id": str(crawl_uuid), "multi_hop": payload.multi_hop}
+    ):
+        # Multi-hop path: bounded decomposition into at most 3 hops, each
+        # with its own retrieval, coverage check and citations, plus a
+        # graph hop for people or role sub-questions.
+        if payload.multi_hop:
+            return await run_multi_hop(
+                db, crawl_uuid, question, payload.limit, True, site_name=site_name
+            )
+        return await _answer_single_hop(
+            db, crawl_uuid, crawl_id, question, payload.limit, site_name
         )
 
+
+async def _answer_single_hop(
+    db: AsyncSession,
+    crawl_uuid,
+    crawl_id: str,
+    question: str,
+    limit: int,
+    site_name: str | None,
+) -> dict[str, Any]:
+    """The single-question path: route, retrieve, enrich on demand."""
     entities = await _named_entities(question)
     route = _route_for(entities)
 
     retrieval = await run_retrieval(
-        db, crawl_uuid, question, payload.limit, True
+        db, crawl_uuid, question, limit, True
     )
     covered = _covers(retrieval)
 
@@ -106,7 +124,7 @@ async def ask(
                 db,
                 crawl_uuid,
                 f"{question} {entity_text}",
-                payload.limit,
+                limit,
                 True,
             )
             if _covers(retry):
@@ -121,7 +139,7 @@ async def ask(
     enriched_query = None
     if not covered:
         enriched_retrieval, enriched_query = await try_enriched_retrieval(
-            db, crawl_uuid, question, payload.limit, True, site_name=site_name
+            db, crawl_uuid, question, limit, True, site_name=site_name
         )
         if enriched_retrieval is not None:
             retrieval = enriched_retrieval

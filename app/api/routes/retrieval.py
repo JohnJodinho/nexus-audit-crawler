@@ -45,6 +45,7 @@ from app.retrieval import (
     VECTOR_TOP_N,
     fuse_bm25_vector,
 )
+from app.tracing import trace_span
 
 log = logging.getLogger("audit_crawler.retrieval")
 
@@ -105,28 +106,47 @@ async def run_retrieval(
     """Run hybrid retrieval for a crawl and return the endpoint payload.
 
     Shared by the retrieve endpoint and the ask endpoint so both rank
-    the same way. ``crawl_uuid`` must already be validated.
+    the same way. ``crawl_uuid`` must already be validated. One span
+    for the retrieval layer, so the BM25, vector and rerank legs nest
+    under it in the request trace. The implementation lives in
+    _run_retrieval.
     """
+    with trace_span(
+        "retrieval", {"crawl_id": str(crawl_uuid), "limit": limit}
+    ):
+        return await _run_retrieval(db, crawl_uuid, query, limit, use_reranker)
+
+
+async def _run_retrieval(
+    db: AsyncSession,
+    crawl_uuid,
+    query: str,
+    limit: int,
+    use_reranker: bool,
+) -> dict[str, Any]:
+    """Hybrid retrieval for a crawl, traced by run_retrieval."""
     wanted = limit
     crawl_id = str(crawl_uuid)
 
-    bm25_ids = await _bm25_ids(db, crawl_uuid, query)
+    with trace_span("retrieval.bm25", {"crawl_id": crawl_id}):
+        bm25_ids = await _bm25_ids(db, crawl_uuid, query)
 
     vector_ids: list[int] = []
     embeddings_available = False
     if embedding_configured():
-        try:
-            client = get_embedding_client()
-            query_vector = await client.embed_query(query)
-            vector_ids = await _vector_ids(db, crawl_uuid, query_vector)
-            embeddings_available = True
-        except EmbeddingError as exc:
-            log.warning(
-                "[RETRIEVE] Embedding leg failed for crawl %s, "
-                "degrading to BM25-only: %s",
-                crawl_id,
-                exc,
-            )
+        with trace_span("retrieval.vector", {"crawl_id": crawl_id}):
+            try:
+                client = get_embedding_client()
+                query_vector = await client.embed_query(query)
+                vector_ids = await _vector_ids(db, crawl_uuid, query_vector)
+                embeddings_available = True
+            except EmbeddingError as exc:
+                log.warning(
+                    "[RETRIEVE] Embedding leg failed for crawl %s, "
+                    "degrading to BM25-only: %s",
+                    crawl_id,
+                    exc,
+                )
 
     fused = fuse_bm25_vector(bm25_ids, vector_ids)
     bm25_rank = {chunk_id: pos + 1 for pos, chunk_id in enumerate(bm25_ids)}
@@ -153,25 +173,26 @@ async def run_retrieval(
     reranked = False
     rerank_score: dict[int, float] = {}
     if use_reranker and ordered_ids and embedding_configured():
-        try:
-            client = get_embedding_client()
-            scored = await client.rerank(
-                query,
-                [chunks[cid].text for cid in ordered_ids],
-                top_n=wanted,
-            )
-            ordered_ids = [ordered_ids[item["index"]] for item in scored]
-            rerank_score = {
-                ordered_ids[pos]: item["score"] for pos, item in enumerate(scored)
-            }
-            reranked = True
-        except EmbeddingError as exc:
-            log.warning(
-                "[RETRIEVE] Reranker failed for crawl %s, keeping fused "
-                "order: %s",
-                crawl_id,
-                exc,
-            )
+        with trace_span("retrieval.rerank", {"crawl_id": crawl_id}):
+            try:
+                client = get_embedding_client()
+                scored = await client.rerank(
+                    query,
+                    [chunks[cid].text for cid in ordered_ids],
+                    top_n=wanted,
+                )
+                ordered_ids = [ordered_ids[item["index"]] for item in scored]
+                rerank_score = {
+                    ordered_ids[pos]: item["score"] for pos, item in enumerate(scored)
+                }
+                reranked = True
+            except EmbeddingError as exc:
+                log.warning(
+                    "[RETRIEVE] Reranker failed for crawl %s, keeping fused "
+                    "order: %s",
+                    crawl_id,
+                    exc,
+                )
 
     ordered_ids = ordered_ids[:wanted]
     results: list[dict[str, Any]] = []

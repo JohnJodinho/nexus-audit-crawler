@@ -209,6 +209,47 @@ def test_trace_span_yields_span_when_enabled():
         assert format(span.get_span_context().trace_id, "032x") == "c" * 32
 
 
+def test_trace_span_nests_under_current_span_of_same_trace(monkeypatch):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+
+    exporter = InMemorySpanExporter()
+    # ALWAYS_ON: the default ParentBased sampler would drop the outer
+    # span, because its synthetic parent carries unsampled trace flags.
+    provider = TracerProvider(sampler=ALWAYS_ON)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("audit_crawler")
+    monkeypatch.setattr(
+        "opentelemetry.trace.get_tracer", lambda name: tracer
+    )
+    fake = FakeLangfuse()
+    configure_tracing(client=fake)
+    set_trace_id("d" * 32)
+    with trace_span("outer") as outer:
+        assert outer is not None
+        with trace_span("inner") as inner:
+            assert inner is not None
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 2
+    by_name = {span.name: span for span in spans}
+    assert format(by_name["outer"].context.trace_id, "032x") == "d" * 32
+    assert format(by_name["inner"].context.trace_id, "032x") == "d" * 32
+    assert by_name["inner"].parent.span_id == by_name["outer"].context.span_id
+
+
+def test_trace_span_propagates_caller_exception(monkeypatch):
+    fake = FakeLangfuse()
+    configure_tracing(client=fake)
+    set_trace_id("e" * 32)
+    with pytest.raises(ValueError, match="boom"):
+        with trace_span("ask"):
+            raise ValueError("boom")
+
+
 def test_reason_codes_are_stable_strings():
     codes = [
         reason_codes.OK,

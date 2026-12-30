@@ -7,6 +7,7 @@ the persistence wiring, and migration 6.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -478,6 +479,85 @@ async def test_retrieve_hybrid_fuses_and_reranks(client, mock_db_session):
     assert body["results"][0]["rerank_score"] == pytest.approx(0.9)
     assert body["results"][0]["rrf_score"] is not None
     assert body["results"][0]["heading_path"] == ["About"]
+
+
+class _SpanRecorder:
+    """Records the names of spans opened through a patched trace_span."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    @contextlib.contextmanager
+    def span(self, name, attributes=None):
+        self.names.append(name)
+        yield None
+
+
+async def test_retrieve_opens_retrieval_spans(client, mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    chunk_a = _make_chunk(1, 10, "T > About\n\nAlpha text about courses.")
+    chunk_b = _make_chunk(2, 11, "T > About\n\nBeta text about courses.")
+    page_a = _make_page(10, "https://www.zibeh.ng/a")
+    page_b = _make_page(11, "https://www.zibeh.ng/b")
+    mock_db_session.execute.side_effect = [
+        _crawl_result(crawl_uuid),
+        _rows_result([(1, 0.9), (2, 0.5)]),
+        _rows_result([(2, 0.01), (1, 0.05)]),
+        _rows_result([(chunk_a, page_a), (chunk_b, page_b)]),
+    ]
+    mock_embed = AsyncMock()
+    mock_embed.embed_query.return_value = [0.1] * 768
+    mock_embed.rerank.return_value = [
+        {"index": 1, "score": 0.9},
+        {"index": 0, "score": 0.2},
+    ]
+    recorder = _SpanRecorder()
+    with (
+        patch(
+            "app.api.routes.retrieval.embedding_configured", return_value=True
+        ),
+        patch(
+            "app.api.routes.retrieval.get_embedding_client",
+            return_value=mock_embed,
+        ),
+        patch("app.api.routes.retrieval.trace_span", new=recorder.span),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/retrieve",
+            json={"query": "courses", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    assert recorder.names == [
+        "retrieval",
+        "retrieval.bm25",
+        "retrieval.vector",
+        "retrieval.rerank",
+    ]
+
+
+async def test_retrieve_bm25_only_opens_bm25_span_only(client, mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    chunk = _make_chunk(7, 42, "T > About\n\nJoule Dynamics builds AI systems.")
+    page = _make_page(42, "https://jouledynamics.me/about")
+    mock_db_session.execute.side_effect = [
+        _crawl_result(crawl_uuid),
+        _rows_result([(7, 0.8)]),
+        _rows_result([(chunk, page)]),
+    ]
+    recorder = _SpanRecorder()
+    with (
+        patch(
+            "app.api.routes.retrieval.embedding_configured", return_value=False
+        ),
+        patch("app.api.routes.retrieval.trace_span", new=recorder.span),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/retrieve",
+            json={"query": "AI systems", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["retrieval_mode"] == "bm25_only"
+    assert recorder.names == ["retrieval", "retrieval.bm25"]
 
 
 async def test_retrieve_unknown_crawl_is_404(client, mock_db_session):
