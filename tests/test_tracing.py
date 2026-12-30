@@ -39,18 +39,37 @@ from app.tracing import (
 )
 
 
+class FakeObservation:
+    """A recording stand-in for a Langfuse observation.
+
+    The real SDK returns an observation that must be ended with
+    .end() before its span is exported. This fake records whether
+    .end() was called, so a test can prove the export path runs.
+    """
+
+    def __init__(self) -> None:
+        self.ended = False
+
+    def end(self) -> None:
+        self.ended = True
+
+
 class FakeLangfuse:
     """A recording stand-in for the Langfuse client."""
 
     def __init__(self) -> None:
         self.observations: list[dict] = []
+        self.ended_observations: list[FakeObservation] = []
         self.flushed = False
 
     def create_trace_id(self) -> str:
         return uuid.uuid4().hex
 
-    def start_observation(self, **kwargs) -> None:
+    def start_observation(self, **kwargs) -> FakeObservation:
         self.observations.append(dict(kwargs))
+        observation = FakeObservation()
+        self.ended_observations.append(observation)
+        return observation
 
     def flush(self) -> None:
         self.flushed = True
@@ -138,6 +157,23 @@ def test_record_generation_writes_observation_with_trace_id():
     assert obs["trace_context"] == {"trace_id": "b" * 32}
     assert obs["metadata"]["status"] == "ok"
     assert obs["metadata"]["latency_s"] == 0.25
+
+
+def test_record_generation_ends_observation_so_it_exports():
+    fake = FakeLangfuse()
+    configure_tracing(client=fake)
+    set_trace_id("b" * 32)
+    record_generation(
+        name="llm.decompose",
+        model="openai/gpt-oss-20b",
+        input=[{"role": "user", "content": "hi"}],
+        output="done",
+        usage={"input": 10, "output": 5, "total": 15},
+        latency_s=0.25,
+        status="ok",
+    )
+    assert len(fake.ended_observations) == 1
+    assert fake.ended_observations[0].ended is True
 
 
 def test_record_generation_error_carries_reason_code():
