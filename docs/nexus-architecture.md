@@ -663,6 +663,34 @@ one `system_logs` table, 90-day retention, 8 wiring points, 12 tests.
 and deploys, none of it is recorded in production. Do not present
 Part B as live.
 
+### 4.8 Tracing (Stage 2, in progress)
+
+One trace per request, from the API route through every layer and
+every model call, so any failure is explainable from its trace and
+any success is explainable the same way. `app/tracing.py` holds
+it: `configure_tracing()` builds the Langfuse client from the env
+vars (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`,
+`LANGFUSE_BASE_URL`, `TRACING_ENABLED` in `app/config.py`) and is
+called once in the app lifespan; `TraceIdMiddleware` makes a fresh
+trace id per request, sets it in a context var, and adds it as the
+`X-Trace-Id` response header, so every API response carries its
+trace id. The ask response also carries `trace_id` in its body
+(single-hop and multi-hop). Every LLM call is recorded as a
+Langfuse generation with its model, inputs, outputs, token usage,
+latency and status (`llm.decompose`, `llm.rewrite`), including
+failures with their reason code. `app/reason_codes.py` lists every
+structured reason code (`rate_limited`, `llm_unconfigured`,
+`llm_auth_error`, `reranker_too_many_tokens`, `graph_hop_failed`,
+and so on). Tracing is fail-open: with no Langfuse keys, or when
+the client cannot be built, every tracing call is a no-op and the
+API works exactly as before. The Langfuse client (v5, OTel-native)
+exports OpenTelemetry spans to Langfuse Cloud; `trace_span()` opens
+a span per layer under the request trace id. Embedding, rerank and
+NER tracing, spans across the remaining layers, and console
+surfacing of the trace id and reason follow in later Stage 2
+work. Traces are read back through the Langfuse MCP server
+(`https://cloud.langfuse.com/api/public/mcp`).
+
 ---
 
 ## 5. Database schema and storage design

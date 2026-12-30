@@ -45,7 +45,7 @@ class FakeLLMClient:
     def configured(self):
         return self._configured
 
-    async def complete(self, messages, temperature=0.0, max_tokens=256):
+    async def complete(self, messages, temperature=0.0, max_tokens=256, purpose="llm"):
         if self._exc is not None:
             raise self._exc
         return self._reply

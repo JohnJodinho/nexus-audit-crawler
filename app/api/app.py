@@ -55,6 +55,7 @@ from app.models.schema import Crawl, init_db
 from app.orchestrator import janitor_loop
 from app.persistence_worker import run_persistence_worker_for_crawl
 from app.redis_client import create_redis_pool
+from app.tracing import TraceIdMiddleware, configure_tracing, flush_tracing
 from app.db.engine import get_db_session
 from sqlalchemy import select
 
@@ -290,6 +291,12 @@ async def run_multitenant_janitor_manager():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager to initialize DB schema and dispose engine on shutdown."""
+    # 0. Tracing first: Langfuse and OpenTelemetry are set up before
+    #    any request is served, so every layer and model call lands
+    #    in one trace. A failure here never fails startup: tracing
+    #    is off and the API works exactly as before.
+    configure_tracing()
+
     # 1. Initialize database tables
     await init_db()
 
@@ -355,6 +362,9 @@ async def lifespan(app: FastAPI):
 
     await close_engine()
 
+    # Flush buffered spans to Langfuse before the process exits.
+    flush_tracing()
+
 
 
 def create_app() -> FastAPI:
@@ -400,6 +410,11 @@ def create_app() -> FastAPI:
 
     # Global per-IP rate limit for /api routes (login keeps its own limiter).
     app.add_middleware(RateLimitMiddleware)
+
+    # One trace id per request, on every response. Added last so it
+    # runs first, before the rate limiter and the routes, and the
+    # trace id is set for the whole request.
+    app.add_middleware(TraceIdMiddleware)
 
     # Browser access is limited to the configured console origins.
     app.add_middleware(

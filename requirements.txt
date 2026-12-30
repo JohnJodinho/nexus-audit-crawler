@@ -26,6 +26,13 @@ httpx
 PyJWT>=2.8,<3
 mcp<2
 
+# Observability (Stage 2): Langfuse traces for every model call and
+# OpenTelemetry spans across every layer. Langfuse v5 is OTel-native:
+# its client exports the spans to Langfuse Cloud.
+langfuse
+opentelemetry-api
+opentelemetry-sdk
+
 # Testing
 pytest
 pytest-asyncio

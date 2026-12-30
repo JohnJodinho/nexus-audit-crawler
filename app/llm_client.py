@@ -379,6 +379,7 @@ class LLMClient:
         messages: list[dict[str, str]],
         temperature: float = 0.0,
         max_tokens: int = 256,
+        purpose: str = "llm",
     ) -> str:
         """Return the assistant message text for a chat completion.
 
@@ -391,7 +392,20 @@ class LLMClient:
         LLMError (or LLMAuthError on 401); the caller decides the
         fallback (single-hop). Temperature defaults to 0.0 so the
         reply is deterministic.
+
+        Every call is recorded as a Langfuse generation (Stage 2):
+        the model, the input messages, the output, the token usage,
+        the latency and the status, under the request trace id. The
+        recording never raises and never changes the result. The
+        purpose names the call (``decompose`` for question
+        splitting, ``rewrite`` for the enrichment rewrite), so the
+        generation in Langfuse says what the call was for.
         """
+        from app import reason_codes
+        from app.tracing import record_generation
+
+        started = time.monotonic()
+        attempted_model = self.model
         payload = {
             "model": self.model,
             "messages": messages,
@@ -402,6 +416,16 @@ class LLMClient:
             data = await self._post(payload, LLM_MAX_RETRIES)
         except LLMModelNotFoundError:
             if self.fallback_model == self.model:
+                record_generation(
+                    name=f"llm.{purpose}",
+                    model=attempted_model,
+                    input=messages,
+                    output=None,
+                    usage=None,
+                    latency_s=time.monotonic() - started,
+                    status="error",
+                    reason=reason_codes.LLM_MODEL_NOT_FOUND,
+                )
                 raise LLMError(
                     f"LLM model not found (404): {self.model}."
                 ) from None
@@ -411,10 +435,21 @@ class LLMClient:
                 self.model,
                 self.fallback_model,
             )
+            attempted_model = self.fallback_model
             payload = {**payload, "model": self.fallback_model}
             try:
                 data = await self._post(payload, 0)
             except LLMModelNotFoundError:
+                record_generation(
+                    name=f"llm.{purpose}",
+                    model=attempted_model,
+                    input=messages,
+                    output=None,
+                    usage=None,
+                    latency_s=time.monotonic() - started,
+                    status="error",
+                    reason=reason_codes.LLM_MODEL_NOT_FOUND,
+                )
                 raise LLMError(
                     "LLM models not found: "
                     f"{self.model} and {self.fallback_model} "
@@ -423,6 +458,17 @@ class LLMClient:
         except LLMRateLimitError as exc:
             if self.fallback_model == self.model:
                 self._mark_rate_limited(exc.retry_after)
+                record_generation(
+                    name=f"llm.{purpose}",
+                    model=attempted_model,
+                    input=messages,
+                    output=None,
+                    usage=None,
+                    latency_s=time.monotonic() - started,
+                    status="error",
+                    reason=reason_codes.RATE_LIMITED,
+                    metadata={"retry_after": exc.retry_after},
+                )
                 raise
             wait = exc.retry_after
             if wait is None:
@@ -436,25 +482,98 @@ class LLMClient:
                 self.fallback_model,
             )
             await asyncio.sleep(wait)
+            attempted_model = self.fallback_model
             payload = {**payload, "model": self.fallback_model}
             try:
                 data = await self._post(payload, 0)
             except LLMRateLimitError as fallback_exc:
                 self._mark_rate_limited(fallback_exc.retry_after)
+                record_generation(
+                    name=f"llm.{purpose}",
+                    model=attempted_model,
+                    input=messages,
+                    output=None,
+                    usage=None,
+                    latency_s=time.monotonic() - started,
+                    status="error",
+                    reason=reason_codes.RATE_LIMITED,
+                    metadata={"retry_after": fallback_exc.retry_after},
+                )
                 raise LLMRateLimitError(
                     "LLM rate limited the request (429) on both "
                     f"{self.model} and {self.fallback_model}.",
                     retry_after=fallback_exc.retry_after,
                 ) from None
+        except LLMError as exc:
+            # Auth errors, transport failures, timeouts and 5xx
+            # after retries all land here. The reason code names
+            # the failure; the caller decides the fallback.
+            if isinstance(exc, LLMAuthError):
+                code = reason_codes.LLM_AUTH_ERROR
+            else:
+                code = reason_codes.LLM_ERROR
+            record_generation(
+                name=f"llm.{purpose}",
+                model=attempted_model,
+                input=messages,
+                output=None,
+                usage=None,
+                latency_s=time.monotonic() - started,
+                status="error",
+                reason=code,
+            )
+            raise
         choices = data.get("choices") or []
         if not choices:
             self._mark_error("LLM returned no choices.")
+            record_generation(
+                name=f"llm.{purpose}",
+                model=attempted_model,
+                input=messages,
+                output=None,
+                usage=None,
+                latency_s=time.monotonic() - started,
+                status="error",
+                reason=reason_codes.LLM_ERROR,
+            )
             raise LLMError("LLM returned no choices.")
         message = choices[0].get("message") or {}
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             self._mark_error("LLM returned an empty message.")
+            record_generation(
+                name=f"llm.{purpose}",
+                model=attempted_model,
+                input=messages,
+                output=None,
+                usage=None,
+                latency_s=time.monotonic() - started,
+                status="error",
+                reason=reason_codes.LLM_ERROR,
+            )
             raise LLMError("LLM returned an empty message.")
+        status = self.last_llm_status
+        tokens = status.get("tokens") if isinstance(status, dict) else None
+        usage = None
+        if isinstance(tokens, dict):
+            usage = {
+                "input": tokens.get("prompt"),
+                "output": tokens.get("completion"),
+                "total": tokens.get("total"),
+            }
+        record_generation(
+            name=f"llm.{purpose}",
+            model=(
+                status.get("model")
+                if isinstance(status, dict) and status.get("model")
+                else attempted_model
+            ),
+            input=messages,
+            output=content,
+            usage=usage,
+            latency_s=time.monotonic() - started,
+            status="ok",
+        )
         return content
 
 

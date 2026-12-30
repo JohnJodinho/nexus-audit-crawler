@@ -39,7 +39,7 @@ class FakeLLMClient:
     def configured(self):
         return self._configured
 
-    async def complete(self, messages, temperature=0.0, max_tokens=256):
+    async def complete(self, messages, temperature=0.0, max_tokens=256, purpose="llm"):
         self.calls += 1
         self.last_max_tokens = max_tokens
         self.last_messages = messages
