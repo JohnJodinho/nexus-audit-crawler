@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import ssl
+import time
 from typing import Any
 
 import httpx
@@ -41,6 +42,7 @@ log = logging.getLogger("audit_crawler.embedding")
 EMBEDDING_DIMENSIONS = 768
 EMBEDDING_MODEL = "bge-base-768-v1"
 RERANK_MODEL = "ms-marco-minilm-reranker-v1"
+NER_MODEL = "spacy-en-core-web-sm-v1"
 EMBEDDING_MAX_BATCH = 8
 EMBEDDING_MAX_CHARS = 2048
 EMBEDDING_MAX_TOKENS = 512
@@ -48,6 +50,14 @@ RERANK_MAX_CANDIDATES = 50
 RERANK_MAX_CHARS = 1200
 RETRY_STATUSES = (503, 504)
 MAX_RETRIES = 3
+
+# Recorded trace inputs are truncated so one generation stays small:
+# a batch holds up to 8 texts of up to 2048 chars, and a rerank call
+# up to 50 candidates of up to 1200 chars. The full text is never
+# needed to explain the call; the truncated text plus the counts in
+# metadata say what was sent.
+TRACE_TEXT_MAX_CHARS = 500
+TRACE_CANDIDATE_MAX_CHARS = 200
 
 _LEADING_ARTICLE_RE = re.compile(r"^(?:the|a|an)\s+", re.IGNORECASE)
 
@@ -81,6 +91,41 @@ def _check_text_limits(text: str) -> None:
             f"Embedding input is about {len(text) // 4} tokens, over the "
             f"{EMBEDDING_MAX_TOKENS} token limit."
         )
+
+
+def _record_model_call(
+    name: str,
+    model: str,
+    input: Any,
+    output: Any,
+    started: float,
+    status: str = "ok",
+    reason: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Record one embedding, rerank or NER call as a Langfuse generation.
+
+    Mirrors the LLM client: the model, the inputs and outputs, the
+    latency and the status, under the request trace id. The service
+    returns no token usage, so usage is None and the counts live in
+    metadata. Recording never raises and never changes the result:
+    record_generation is a no-op when tracing is off and swallows
+    its own failures. Vectors are never recorded: the output carries
+    the count and the dimensions, not the floats.
+    """
+    from app.tracing import record_generation
+
+    record_generation(
+        name=name,
+        model=model,
+        input=input,
+        output=output,
+        usage=None,
+        latency_s=time.monotonic() - started,
+        status=status,
+        reason=reason,
+        metadata=metadata,
+    )
 
 
 class EmbeddingClient:
@@ -183,24 +228,60 @@ class EmbeddingClient:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), EMBEDDING_MAX_BATCH):
             batch = texts[start : start + EMBEDDING_MAX_BATCH]
-            data = await self._post(
-                "/v1/embeddings",
-                {"input": batch, "model": EMBEDDING_MODEL, "input_type": input_type},
-            )
-            items = data.get("data") or []
-            if len(items) != len(batch):
-                raise EmbeddingError(
-                    f"Embedding service returned {len(items)} vectors "
-                    f"for {len(batch)} texts."
+            started = time.monotonic()
+            trace_input = {
+                "input_type": input_type,
+                "texts": [text[:TRACE_TEXT_MAX_CHARS] for text in batch],
+            }
+            trace_meta = {
+                "batch_size": len(batch),
+                "total_chars": sum(len(text) for text in batch),
+            }
+            try:
+                data = await self._post(
+                    "/v1/embeddings",
+                    {
+                        "input": batch,
+                        "model": EMBEDDING_MODEL,
+                        "input_type": input_type,
+                    },
                 )
-            for item in items:
-                vector = item.get("embedding")
-                if not isinstance(vector, list) or len(vector) != EMBEDDING_DIMENSIONS:
+                items = data.get("data") or []
+                if len(items) != len(batch):
                     raise EmbeddingError(
-                        "Embedding service returned a vector that is not "
-                        f"{EMBEDDING_DIMENSIONS}-dim."
+                        f"Embedding service returned {len(items)} vectors "
+                        f"for {len(batch)} texts."
                     )
-                vectors.append([float(v) for v in vector])
+                for item in items:
+                    vector = item.get("embedding")
+                    if not isinstance(vector, list) or len(vector) != EMBEDDING_DIMENSIONS:
+                        raise EmbeddingError(
+                            "Embedding service returned a vector that is not "
+                            f"{EMBEDDING_DIMENSIONS}-dim."
+                        )
+                    vectors.append([float(v) for v in vector])
+            except EmbeddingError as exc:
+                from app import reason_codes
+
+                _record_model_call(
+                    "embedding.embed",
+                    EMBEDDING_MODEL,
+                    trace_input,
+                    None,
+                    started,
+                    status="error",
+                    reason=reason_codes.EMBEDDING_ERROR,
+                    metadata=trace_meta,
+                )
+                raise
+            _record_model_call(
+                "embedding.embed",
+                EMBEDDING_MODEL,
+                trace_input,
+                {"vectors": len(items), "dimensions": EMBEDDING_DIMENSIONS},
+                started,
+                metadata=trace_meta,
+            )
         return vectors
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -232,14 +313,40 @@ class EmbeddingClient:
                 f"got {len(candidates)}."
             )
         truncated = [text[:RERANK_MAX_CHARS] for text in candidates]
-        data = await self._post(
-            "/v1/rerank",
-            {
-                "model": RERANK_MODEL,
-                "query": query,
-                "documents": truncated,
-            },
-        )
+        started = time.monotonic()
+        trace_input = {
+            "query": query,
+            "candidate_count": len(truncated),
+            "candidates": [
+                text[:TRACE_CANDIDATE_MAX_CHARS] for text in truncated
+            ],
+        }
+        try:
+            data = await self._post(
+                "/v1/rerank",
+                {
+                    "model": RERANK_MODEL,
+                    "query": query,
+                    "documents": truncated,
+                },
+            )
+        except EmbeddingError as exc:
+            from app import reason_codes
+
+            code = reason_codes.EMBEDDING_ERROR
+            if "too_many_tokens" in str(exc):
+                code = reason_codes.RERANKER_TOO_MANY_TOKENS
+            _record_model_call(
+                "rerank.rerank",
+                RERANK_MODEL,
+                trace_input,
+                None,
+                started,
+                status="error",
+                reason=code,
+                metadata={"candidate_count": len(truncated)},
+            )
+            raise
         results = data.get("data") or []
         scored = [
             {"index": int(item["index"]), "score": float(item["score"])}
@@ -249,11 +356,36 @@ class EmbeddingClient:
         scored.sort(key=lambda item: item["score"], reverse=True)
         if top_n is not None:
             scored = scored[:top_n]
+        _record_model_call(
+            "rerank.rerank",
+            RERANK_MODEL,
+            trace_input,
+            scored,
+            started,
+            metadata={"candidate_count": len(truncated)},
+        )
         return scored
 
     async def extract_names(self, text: str) -> list[dict[str, Any]]:
         """Return PERSON/ORG spans with leading articles stripped."""
-        data = await self._post("/v1/ner", {"text": text})
+        started = time.monotonic()
+        trace_input = text[:TRACE_TEXT_MAX_CHARS]
+        try:
+            data = await self._post("/v1/ner", {"text": text})
+        except EmbeddingError as exc:
+            from app import reason_codes
+
+            _record_model_call(
+                "ner.extract",
+                NER_MODEL,
+                trace_input,
+                None,
+                started,
+                status="error",
+                reason=reason_codes.EMBEDDING_ERROR,
+                metadata={"text_chars": len(text)},
+            )
+            raise
         entities = data.get("data") or []
         names = []
         for entity in entities:
@@ -271,6 +403,14 @@ class EmbeddingClient:
                     "end": entity.get("end_char"),
                 }
             )
+        _record_model_call(
+            "ner.extract",
+            NER_MODEL,
+            trace_input,
+            names,
+            started,
+            metadata={"text_chars": len(text)},
+        )
         return names
 
 
