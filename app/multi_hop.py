@@ -60,7 +60,7 @@ from app.enrichment import try_enriched_retrieval
 from app.graph_entities import ROLE_VOCABULARY
 from app.llm_client import LLMClient, LLMError, get_llm_client
 from app.models.schema import GraphEdge, GraphEntity, Page, PageChunk
-from app.tracing import current_trace_id
+from app.tracing import current_trace_id, trace_span
 
 log = logging.getLogger("audit_crawler.multi_hop")
 
@@ -167,15 +167,16 @@ async def decompose_question(
         )
         return [question]
     try:
-        reply = await client.complete(
-            [
-                {"role": "system", "content": DECOMPOSE_SYSTEM_PROMPT},
-                {"role": "user", "content": question},
-            ],
-            temperature=0.0,
-            max_tokens=256,
-            purpose="decompose",
-        )
+        with trace_span("multi_hop.decompose"):
+            reply = await client.complete(
+                [
+                    {"role": "system", "content": DECOMPOSE_SYSTEM_PROMPT},
+                    {"role": "user", "content": question},
+                ],
+                temperature=0.0,
+                max_tokens=256,
+                purpose="decompose",
+            )
     except LLMError as exc:
         log.warning(
             "[MULTI_HOP] LLM decomposition failed, single-hop: %s", exc
@@ -331,6 +332,27 @@ async def run_multi_hop(
     llm_client: LLMClient | None = None,
     site_name: str | None = None,
 ) -> dict[str, Any]:
+    """Answer a question by bounded decomposition, traced.
+
+    One span for the multi-hop layer, so the decomposition, per-hop
+    retrieval, enrichment and graph hop spans nest under it in the
+    request trace. The implementation lives in _run_multi_hop.
+    """
+    with trace_span("multi_hop", {"crawl_id": str(crawl_uuid)}):
+        return await _run_multi_hop(
+            db, crawl_uuid, question, limit, use_reranker, llm_client, site_name
+        )
+
+
+async def _run_multi_hop(
+    db: AsyncSession,
+    crawl_uuid,
+    question: str,
+    limit: int,
+    use_reranker: bool = True,
+    llm_client: LLMClient | None = None,
+    site_name: str | None = None,
+) -> dict[str, Any]:
     """Answer a question by bounded decomposition into at most 3 hops.
 
     The LLM splits the question into sub-questions; when it cannot,
@@ -413,9 +435,12 @@ async def run_multi_hop(
         graph_people_rows: list[dict[str, Any]] = []
         if is_people_role_question(sub_question, entities):
             try:
-                graph_people_rows = await graph_people(
-                    db, crawl_uuid, MULTI_HOP_CHUNK_BUDGET
-                )
+                with trace_span(
+                    "multi_hop.graph", {"crawl_id": str(crawl_uuid)}
+                ):
+                    graph_people_rows = await graph_people(
+                        db, crawl_uuid, MULTI_HOP_CHUNK_BUDGET
+                    )
             except Exception as exc:  # noqa: BLE001 - a graph failure must not fail the hop
                 log.warning(
                     "[MULTI_HOP] Graph hop failed for crawl %s: %s: %s",

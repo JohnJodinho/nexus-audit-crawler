@@ -44,6 +44,7 @@ from app.ask_core import _covers
 from app.config import settings
 from app.llm_client import LLMClient, LLMError, get_llm_client
 from app.models.schema import Crawl
+from app.tracing import trace_span
 
 log = logging.getLogger("audit_crawler.enrichment")
 
@@ -246,20 +247,23 @@ async def try_enriched_retrieval(
     site name is given it is passed to the rewrite, so the query may
     include the name of the site being asked about.
     """
-    enriched_query = await rewrite_question(question, llm_client, site_name)
-    if enriched_query is None:
-        return None, None
-    retrieval = await run_retrieval(
-        db, crawl_uuid, enriched_query, limit, use_reranker
-    )
-    if not _covers(retrieval):
-        results = retrieval.get("results") or []
-        top_score = results[0].get("rerank_score") if results else None
-        log.info(
-            "[ENRICHMENT] Enriched retrieval did not cover, keeping "
-            "original result: query=%s top_score=%s",
-            enriched_query,
-            top_score,
+    # One span for the enrichment layer, so the rewrite generation and
+    # the second retrieval nest under it in the request trace.
+    with trace_span("enrichment", {"crawl_id": str(crawl_uuid)}):
+        enriched_query = await rewrite_question(question, llm_client, site_name)
+        if enriched_query is None:
+            return None, None
+        retrieval = await run_retrieval(
+            db, crawl_uuid, enriched_query, limit, use_reranker
         )
-        return None, None
-    return retrieval, enriched_query
+        if not _covers(retrieval):
+            results = retrieval.get("results") or []
+            top_score = results[0].get("rerank_score") if results else None
+            log.info(
+                "[ENRICHMENT] Enriched retrieval did not cover, keeping "
+                "original result: query=%s top_score=%s",
+                enriched_query,
+                top_score,
+            )
+            return None, None
+        return retrieval, enriched_query

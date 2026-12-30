@@ -46,6 +46,7 @@ import os
 import random
 import re
 import ssl
+import sys
 import uuid
 from typing import Any
 
@@ -191,41 +192,79 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None):
 
     A no-op when tracing is off. The span joins the request trace
     id when one is set, so the layers of one request land in one
-    trace in Langfuse. Never raises.
+    trace in Langfuse. When a span is already open for this request's
+    trace, the new span nests under it, so the layers form a tree;
+    otherwise the span joins the trace through a synthetic parent
+    carrying the request trace id. Never raises, and never swallows
+    an exception from the code inside the span: the span ends and
+    the exception propagates to the caller.
     """
+    entered = None
+    span = None
     try:
-        if not tracing_enabled():
-            yield None
-            return
-        from opentelemetry import trace as otel_trace
-        from opentelemetry.trace import NonRecordingSpan, SpanContext
+        if tracing_enabled():
+            from opentelemetry import trace as otel_trace
+            from opentelemetry.trace import NonRecordingSpan, SpanContext
 
-        tracer = otel_trace.get_tracer("audit_crawler")
-        trace_id = current_trace_id()
-        context = None
-        if trace_id:
-            try:
-                # The parent is a non-recording span carrying the
-                # request trace id, so this span joins that trace.
-                # The span id must be non-zero, so one is drawn at
-                # random; it only identifies the synthetic parent.
-                parent_span_id = random.getrandbits(64) or 1
-                span_context = SpanContext(
-                    trace_id=int(trace_id, 16),
-                    span_id=parent_span_id,
-                    is_remote=True,
-                )
-                context = otel_trace.set_span_in_context(
-                    NonRecordingSpan(span_context)
-                )
-            except (ValueError, TypeError):
-                context = None
-        with tracer.start_as_current_span(
-            name, context=context, attributes=attributes or {}
-        ) as span:
-            yield span
+            tracer = otel_trace.get_tracer("audit_crawler")
+            trace_id = current_trace_id()
+            context = None
+            if trace_id:
+                wanted = None
+                try:
+                    wanted = int(trace_id, 16)
+                except (ValueError, TypeError):
+                    wanted = None
+                if wanted:
+                    current = otel_trace.get_current_span()
+                    current_context = (
+                        current.get_span_context() if current is not None else None
+                    )
+                    if (
+                        current_context is not None
+                        and current_context.is_valid
+                        and current_context.trace_id == wanted
+                    ):
+                        # Already inside a span of this request's
+                        # trace: nest under it. The current context
+                        # is used, so context stays None here.
+                        context = None
+                    else:
+                        # The parent is a non-recording span carrying
+                        # the request trace id, so this span joins
+                        # that trace. The span id must be non-zero,
+                        # so one is drawn at random; it only
+                        # identifies the synthetic parent.
+                        parent_span_id = random.getrandbits(64) or 1
+                        span_context = SpanContext(
+                            trace_id=wanted,
+                            span_id=parent_span_id,
+                            is_remote=True,
+                        )
+                        context = otel_trace.set_span_in_context(
+                            NonRecordingSpan(span_context)
+                        )
+            cm = tracer.start_as_current_span(
+                name, context=context, attributes=attributes or {}
+            )
+            span = cm.__enter__()
+            entered = cm
     except Exception:  # noqa: BLE001 - tracing must never break the caller
-        yield None
+        entered = None
+        span = None
+    try:
+        yield span
+    finally:
+        # End the span, recording the exception when one is in
+        # flight, and let the caller's exception propagate. The
+        # yield sits outside the setup try on purpose: an exception
+        # thrown into this generator must reach the caller, not be
+        # caught by the setup handler and yielded past.
+        if entered is not None:
+            try:
+                entered.__exit__(*sys.exc_info())
+            except Exception:  # noqa: BLE001 - ending a span must not break the caller
+                pass
 
 
 def record_generation(

@@ -8,6 +8,7 @@ is a valid answer when no chunk covers the question.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -119,6 +120,43 @@ def _patch_ner(entities):
             return_value=_ner_mock(entities),
         ),
     )
+
+
+class _SpanRecorder:
+    """Records the names of spans opened through a patched trace_span."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    @contextlib.contextmanager
+    def span(self, name, attributes=None):
+        self.names.append(name)
+        yield None
+
+
+async def test_ask_opens_ask_span(client, mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
+    retrieval = _retrieval(
+        [_result(1, "We offer 45 professional courses.", rerank_score=0.9)]
+    )
+    recorder = _SpanRecorder()
+    ner_patches = _patch_ner([])
+    with (
+        ner_patches[0],
+        ner_patches[1],
+        patch(
+            "app.api.routes.ask.run_retrieval",
+            new=AsyncMock(return_value=retrieval),
+        ),
+        patch("app.api.routes.ask.trace_span", new=recorder.span),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/ask",
+            json={"question": "How many courses are offered?", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    assert recorder.names == ["ask"]
 
 
 def test_route_for_person_is_local():

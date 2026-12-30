@@ -8,6 +8,7 @@ chunks. Every enrichment failure keeps the original result.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from unittest.mock import AsyncMock, patch
 
@@ -293,6 +294,41 @@ async def test_try_enriched_retrieval_uses_covering_pass():
     assert query == "refund policy"
     assert run_mock.await_count == 1
     assert run_mock.await_args.args[2] == "refund policy"
+
+
+class _SpanRecorder:
+    """Records the names of spans opened through a patched trace_span."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    @contextlib.contextmanager
+    def span(self, name, attributes=None):
+        self.names.append(name)
+        yield None
+
+
+async def test_try_enriched_retrieval_opens_enrichment_span():
+    db = AsyncMock()
+    covered = _retrieval(
+        [_result(1, "We offer a full refund.", rerank_score=0.9)]
+    )
+    client = FakeLLMClient(reply="refund policy")
+    recorder = _SpanRecorder()
+    with (
+        patch(
+            "app.enrichment.run_retrieval",
+            new=AsyncMock(return_value=covered),
+        ),
+        patch("app.enrichment.trace_span", new=recorder.span),
+    ):
+        retrieval, query = await try_enriched_retrieval(
+            db, "crawl-id", "What is the refund policy?", 10, True,
+            llm_client=client,
+        )
+    assert retrieval is covered
+    assert query == "refund policy"
+    assert recorder.names == ["enrichment"]
 
 
 async def test_try_enriched_retrieval_none_when_pass_does_not_cover():

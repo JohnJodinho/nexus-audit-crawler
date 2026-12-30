@@ -8,6 +8,7 @@ answer is the per-hop answers joined, with a citation per claim.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -56,6 +57,55 @@ def _fake_split(sub_questions):
     import json
 
     return FakeLLMClient(reply=json.dumps(sub_questions))
+
+
+class _SpanRecorder:
+    """Records the names of spans opened through a patched trace_span."""
+
+    def __init__(self) -> None:
+        self.names: list[str] = []
+
+    @contextlib.contextmanager
+    def span(self, name, attributes=None):
+        self.names.append(name)
+        yield None
+
+
+async def test_multi_hop_opens_layer_spans(mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    first = _retrieval(
+        [_result(1, "We are a technology institute.", rerank_score=0.9)]
+    )
+    second = _retrieval(
+        [_result(2, "Ada Lovelace leads the programme.", rerank_score=0.8)]
+    )
+    ner = AsyncMock(side_effect=[[], [{"text": "Ada Lovelace", "label": "PERSON"}]])
+    run_mock = AsyncMock(side_effect=[first, second])
+    recorder = _SpanRecorder()
+    with (
+        patch("app.multi_hop._named_entities", new=ner),
+        patch("app.multi_hop.run_retrieval", new=run_mock),
+        patch(
+            "app.multi_hop.graph_people",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch("app.multi_hop.trace_span", new=recorder.span),
+    ):
+        result = await run_multi_hop(
+            mock_db_session,
+            crawl_uuid,
+            "What is this business about, and who leads the programme?",
+            10,
+            llm_client=_fake_split(
+                ["What is this business about", "who leads the programme"]
+            ),
+        )
+    assert result["verdict"] == "answered"
+    assert recorder.names == [
+        "multi_hop",
+        "multi_hop.decompose",
+        "multi_hop.graph",
+    ]
 
 
 @pytest_asyncio.fixture
