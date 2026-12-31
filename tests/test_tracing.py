@@ -215,12 +215,13 @@ def test_trace_span_nests_under_current_span_of_same_trace(monkeypatch):
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
         InMemorySpanExporter,
     )
-    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
     exporter = InMemorySpanExporter()
-    # ALWAYS_ON: the default ParentBased sampler would drop the outer
-    # span, because its synthetic parent carries unsampled trace flags.
-    provider = TracerProvider(sampler=ALWAYS_ON)
+    # Default sampler (ParentBased): the outer span is exported
+    # because the synthetic parent is marked sampled. With unsampled
+    # flags the sampler would drop it, and no layer span would ever
+    # reach Langfuse.
+    provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer("audit_crawler")
     monkeypatch.setattr(

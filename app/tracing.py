@@ -204,7 +204,11 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None):
     try:
         if tracing_enabled():
             from opentelemetry import trace as otel_trace
-            from opentelemetry.trace import NonRecordingSpan, SpanContext
+            from opentelemetry.trace import (
+                NonRecordingSpan,
+                SpanContext,
+                TraceFlags,
+            )
 
             tracer = otel_trace.get_tracer("audit_crawler")
             trace_id = current_trace_id()
@@ -234,11 +238,18 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None):
                         # the request trace id, so this span joins
                         # that trace. The span id must be non-zero,
                         # so one is drawn at random; it only
-                        # identifies the synthetic parent.
+                        # identifies the synthetic parent. The parent
+                        # is marked sampled, so the default
+                        # ParentBased sampler keeps the span: with
+                        # unsampled flags the sampler drops it, and
+                        # no layer span ever reaches Langfuse. This
+                        # is the same marking the Langfuse SDK uses
+                        # for its own remote parent.
                         parent_span_id = random.getrandbits(64) or 1
                         span_context = SpanContext(
                             trace_id=wanted,
                             span_id=parent_span_id,
+                            trace_flags=TraceFlags(0x01),
                             is_remote=True,
                         )
                         context = otel_trace.set_span_in_context(
