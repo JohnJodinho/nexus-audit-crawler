@@ -65,6 +65,55 @@ _trace_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 _client: Any = None
 _configured: bool | None = None
 
+# The tracer name for the layer spans opened by trace_span. The
+# Langfuse span export filter must know this name, so it is one
+# constant, used both where the spans are created and where the
+# export filter is defined.
+_TRACER_NAME = "audit_crawler"
+
+
+def _default_export_span(span: Any) -> bool:
+    """The Langfuse default span export filter, or a local copy.
+
+    The SDK default exports spans from the Langfuse SDK tracer,
+    spans carrying gen_ai.* attributes, and spans from known LLM
+    instrumentation scopes. It is imported from the SDK when
+    available; when the SDK moves it, the local copy keeps the
+    same behaviour for the cases that matter here.
+    """
+    try:
+        from langfuse._client.span_filter import is_default_export_span
+
+        return bool(is_default_export_span(span))
+    except Exception:  # noqa: BLE001 - fall back to the local copy
+        scope = getattr(span, "instrumentation_scope", None)
+        if scope is not None and getattr(scope, "name", None) == "langfuse-sdk":
+            return True
+        attributes = getattr(span, "attributes", None) or {}
+        return any(str(key).startswith("gen_ai.") for key in attributes)
+
+
+def _should_export_span(span: Any) -> bool:
+    """Decide whether the Langfuse span processor exports a span.
+
+    The SDK default filter drops our layer spans: they come from
+    the "audit_crawler" tracer and carry no gen_ai.* attributes,
+    so they are not Langfuse SDK spans, not GenAI spans, and not
+    from a known LLM instrumentor. Without this callback the
+    sampled layer spans are recorded by the SDK and then dropped
+    in on_end, so no span ever lands in Langfuse. This callback
+    exports our layer spans and defers to the SDK default for
+    everything else. It never raises: a failing check drops the
+    span rather than breaking the caller.
+    """
+    try:
+        scope = getattr(span, "instrumentation_scope", None)
+        if scope is not None and getattr(scope, "name", None) == _TRACER_NAME:
+            return True
+        return _default_export_span(span)
+    except Exception:  # noqa: BLE001 - a failing filter must not break export
+        return False
+
 # Bracketed IPv6 literals in NO_PROXY break httpx URL parsing
 # (``[::1]`` is read as host ``[`` with port ``:1]``). Only those
 # entries are removed; the rest of the list is kept.
@@ -109,6 +158,7 @@ def _build_langfuse_client() -> Any:
         secret_key=settings.LANGFUSE_SECRET_KEY,
         host=settings.LANGFUSE_BASE_URL,
         httpx_client=http_client,
+        should_export_span=_should_export_span,
     )
 
 
@@ -210,7 +260,7 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None):
                 TraceFlags,
             )
 
-            tracer = otel_trace.get_tracer("audit_crawler")
+            tracer = otel_trace.get_tracer(_TRACER_NAME)
             trace_id = current_trace_id()
             context = None
             if trace_id:
