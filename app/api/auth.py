@@ -48,6 +48,19 @@ class Principal:
 
     subject: str
     actor_type: str = "operator"
+    # Token scope: "read" can only read, "full" can also write. Tokens
+    # issued before scopes existed carry no claim and default to "full",
+    # so existing operator tokens keep working unchanged.
+    scope: str = "full"
+
+
+# Operator token scopes. "read" allows read tools and read endpoints
+# only; "full" allows those plus write tools and mutations. The rank
+# order decides whether a scope is enough for a required scope.
+SCOPE_READ = "read"
+SCOPE_FULL = "full"
+SCOPE_RANK = {SCOPE_READ: 1, SCOPE_FULL: 2}
+_KNOWN_SCOPES = frozenset(SCOPE_RANK)
 
 
 class AuthConfigurationError(Exception):
@@ -139,12 +152,15 @@ def verify_operator_credentials(username: str, password: str) -> str | None:
     return None
 
 
-def issue_access_token(subject: str) -> str:
+def issue_access_token(subject: str, scope: str = SCOPE_FULL) -> str:
     """Sign an access token for the configured operator.
 
     Its lifetime follows ACCESS_TOKEN_TTL_SECONDS from the environment
     (default 3600 s / 1 hour; 172800 s / 48 hours during testing).
+    The scope claim is "read" or "full" and defaults to "full".
     """
+    if scope not in _KNOWN_SCOPES:
+        raise ValueError(f"Unknown token scope: {scope!r}.")
     _, _, token_secret = _configured_credentials()
     now = datetime.datetime.now(datetime.UTC)
     return jwt.encode(
@@ -152,6 +168,7 @@ def issue_access_token(subject: str) -> str:
             "iss": _TOKEN_ISSUER,
             "aud": _TOKEN_AUDIENCE,
             "sub": subject,
+            "scope": scope,
             "iat": now,
             "exp": now + datetime.timedelta(seconds=settings.ACCESS_TOKEN_TTL_SECONDS),
         },
@@ -190,7 +207,38 @@ def _operator_principal(claims: dict[str, Any], configured_username: str) -> Pri
     subject = claims.get("sub")
     if not isinstance(subject, str) or not hmac.compare_digest(subject, configured_username):
         raise _unauthorized()
-    return Principal(subject=subject)
+    scope = claims.get("scope", SCOPE_FULL)
+    if not isinstance(scope, str) or scope not in _KNOWN_SCOPES:
+        raise _unauthorized()
+    return Principal(subject=subject, scope=scope)
+
+
+def scope_sufficient(granted: str, required: str) -> bool:
+    """True when the granted scope covers the required scope."""
+    return SCOPE_RANK.get(granted, 0) >= SCOPE_RANK.get(required, 0)
+
+
+def require_scope(required: str):
+    """FastAPI dependency factory: allow only principals whose scope covers ``required``.
+
+    A principal with an insufficient scope gets 403, not 401: the token
+    is valid, it simply does not grant this operation.
+    """
+
+    async def _check_scope(
+        principal: Principal = Depends(require_authenticated_principal),
+    ) -> Principal:
+        if not scope_sufficient(principal.scope, required):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"This operation requires the {required} scope; "
+                    f"the current token has the {principal.scope} scope."
+                ),
+            )
+        return principal
+
+    return _check_scope
 
 
 def _evaluation_principal(token: str, request: Request) -> Principal | None:

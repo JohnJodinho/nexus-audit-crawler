@@ -31,6 +31,11 @@ class LoginRequest(BaseModel):
 
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
+    # Requested token scope: "read" for read-only clients such as an
+    # MCP client that only asks and reads, "full" for the console and
+    # anything that also writes. Defaults to "full"; anything else is
+    # rejected with 422 by the Literal type.
+    scope: Literal["read", "full"] = "full"
 
 
 class LoginResponse(BaseModel):
@@ -46,6 +51,8 @@ class LoginResponse(BaseModel):
     # Schema default is the config default (3600 s / 1 hour). The live
     # value is set explicitly by the login handler.
     expires_in: int = 3600
+    # The scope granted on this token, echoing the login request.
+    scope: Literal["read", "full"] = "full"
 
 
 def _authentication_unavailable(exc: AuthConfigurationError) -> HTTPException:
@@ -118,8 +125,9 @@ async def login(
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
         return LoginResponse(
-            access_token=issue_access_token(subject),
+            access_token=issue_access_token(subject, scope=credentials.scope),
             expires_in=settings.ACCESS_TOKEN_TTL_SECONDS,
+            scope=credentials.scope,
         )
     except AuthConfigurationError as exc:
         raise _authentication_unavailable(exc) from exc

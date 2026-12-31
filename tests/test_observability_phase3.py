@@ -591,7 +591,9 @@ async def test_login_timing_records_per_stage_timings(monkeypatch):
         return "operator"
 
     monkeypatch.setattr(auth_route, "verify_operator_credentials", _slow_verify)
-    monkeypatch.setattr(auth_route, "issue_access_token", lambda subject: "fake-token")
+    monkeypatch.setattr(
+        auth_route, "issue_access_token", lambda subject, scope="full": "fake-token"
+    )
 
     from fastapi import Response
     from app.api.routes.auth import LoginRequest
