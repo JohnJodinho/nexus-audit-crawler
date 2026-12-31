@@ -251,6 +251,87 @@ def test_trace_span_propagates_caller_exception(monkeypatch):
             raise ValueError("boom")
 
 
+def _make_readable_span(scope_name, attributes=None):
+    """A real OTel ReadableSpan with the given tracer scope name."""
+    import time
+
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+    from opentelemetry.trace import SpanContext, SpanKind
+
+    context = SpanContext(
+        trace_id=0x1234567890ABCDEF1234567890ABCDEF,
+        span_id=0x1234567890ABCDEF,
+        is_remote=False,
+    )
+    now = int(time.time() * 1e9)
+    return ReadableSpan(
+        name="ask",
+        context=context,
+        parent=None,
+        resource=Resource.create({}),
+        attributes=attributes or {},
+        events=(),
+        links=(),
+        kind=SpanKind.INTERNAL,
+        status=None,
+        start_time=now,
+        end_time=now,
+        instrumentation_scope=InstrumentationScope(name=scope_name, version="1.0"),
+    )
+
+
+def test_should_export_span_exports_audit_crawler_layer_spans():
+    from app.tracing import _should_export_span
+
+    assert _should_export_span(_make_readable_span("audit_crawler")) is True
+
+
+def test_should_export_span_keeps_langfuse_sdk_spans():
+    from app.tracing import _should_export_span
+
+    assert _should_export_span(_make_readable_span("langfuse-sdk")) is True
+
+
+def test_should_export_span_keeps_gen_ai_spans():
+    from app.tracing import _should_export_span
+
+    span = _make_readable_span("some-lib", {"gen_ai.system": "groq"})
+    assert _should_export_span(span) is True
+
+
+def test_should_export_span_drops_unrelated_spans():
+    from app.tracing import _should_export_span
+
+    assert _should_export_span(_make_readable_span("some-other-lib")) is False
+
+
+def test_build_langfuse_client_passes_export_filter(monkeypatch):
+    from app import tracing
+
+    seen: dict = {}
+
+    class FakeLangfuseCtor:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr("langfuse.Langfuse", FakeLangfuseCtor)
+    monkeypatch.setattr(
+        tracing.settings, "LANGFUSE_PUBLIC_KEY", "pk-test"
+    )
+    monkeypatch.setattr(
+        tracing.settings, "LANGFUSE_SECRET_KEY", "sk-test"
+    )
+    monkeypatch.setattr(
+        tracing.settings, "LANGFUSE_BASE_URL", "https://cloud.langfuse.com"
+    )
+    tracing._build_langfuse_client()
+    assert callable(seen.get("should_export_span"))
+    assert seen["should_export_span"](_make_readable_span("audit_crawler")) is True
+    assert seen["should_export_span"](_make_readable_span("some-other-lib")) is False
+
+
 def test_reason_codes_are_stable_strings():
     codes = [
         reason_codes.OK,
