@@ -940,6 +940,145 @@ otherwise.
 
 ---
 
+## 7. MCP query server (Stage 3)
+
+The backend also serves a Model Context Protocol server at `/mcp`,
+so an MCP client (an agent, an IDE, a chat tool) can ask questions
+about a crawled site and read crawl data without calling the REST API
+directly. The MCP server is the same FastAPI process, the same
+database, and the same GraphRAG query layer; it is a second front
+door, not a second system.
+
+### 7.1 Endpoint and transport
+
+- **URL:** `https://nexus-query-api.onrender.com/mcp` (streamable
+  HTTP, MCP Python SDK `FastMCP`). A client connects with
+  `streamable_http_client`, sends `initialize`, then `tools/list` and
+  `tools/call` as JSON-RPC over POST. The session is stateful: the
+  server keeps a session per client and the client sends the session
+  id on later requests.
+- **Mounting:** the SDK's streamable HTTP app serves its endpoint at
+  `/mcp` itself, so it is mounted at the root of the FastAPI app and
+  placed last in the route list, after `/api/*`, `/health`, `/` and
+  `/ready`, which all match first. Mounting it under `/mcp` would put
+  the endpoint at `/mcp/mcp`. The mount is skipped when the MCP SDK
+  is not installed, so startup never fails on a missing extra.
+- **Session manager:** the SDK's session manager must run for `/mcp`
+  to serve requests. Its own lifespan never runs for a mounted
+  sub-app, so the FastAPI lifespan enters it (`app/mcp/http.py`,
+  `get_mcp_session_manager`). Without it every MCP request fails
+  with "Task group is not initialized".
+- **DNS rebinding protection:** the SDK defaults to allowing only
+  `localhost`, `127.0.0.1` and `[::1]` hosts (with a port). A client
+  connecting to any other host gets `421 Misdirected Request`. The
+  tests connect to `http://localhost:8000` for this reason.
+
+### 7.2 Auth and scopes
+
+- **Bearer operator JWT only.** The same token the console uses
+  (`POST /api/auth/login`). The eval token is not accepted on `/mcp`,
+  and there is no anonymous access: a request with no token, or a
+  bad token, is rejected with 401 before any MCP handling.
+- **Two scopes.** `read` (ask and read tools) and `full` (everything,
+  including starting a crawl). The scope is requested at login
+  (`POST /api/auth/login` with `"scope": "read"` or `"full"`,
+  default `full`; anything else is 422) and carried as a `scope`
+  claim on the token. The login response echoes the granted scope.
+  Tokens issued before scopes existed carry no claim and default to
+  `full`. An unknown scope value on a token is rejected with 401.
+- **Enforcement.** A read-scoped token calling a write tool gets a
+  tool error, not a silent success: `start_audit` requires `full`
+  and a read token calling it is refused. The scope check runs
+  inside the tool (`require_mcp_scope`), with the principal carried
+  on a context variable set by the auth middleware for the request.
+  The stdio path (no HTTP principal) allows all tools, because there
+  is no token to check; the HTTP endpoint always sets a principal.
+
+### 7.3 Tools (11)
+
+Read tools (`read` scope):
+
+| Tool | What it does |
+| --- | --- |
+| `ask` | Ask a natural-language question about a crawl. Same GraphRAG path as `POST /api/ask`: routing, hybrid retrieval, coverage gate, LLM enrichment on demand, multi-hop split (max 3 sub-questions) and graph hop for people and role questions. Returns verdict, answer, evidence with citations, route, enrichment, trace_id, and a reason code when the answer is not_stated or a leg degraded. |
+| `retrieve_chunks` | Retrieve the top chunks for a query on a crawl, with scores. Same retrieval as `POST /api/retrieve`, plus the trace_id. |
+| `list_crawls` | List crawls (same payload as the REST list endpoint). |
+| `list_entities` | List the extracted entities for a crawl. |
+| `get_entity_graph` | The entity graph for a crawl: people and organisations plus edges. |
+| `get_audit_status` | Status of a crawl (same as the REST status endpoint). |
+| `get_audit_summary` | Summary of a crawl. |
+| `get_audit_findings` | Findings of a crawl. |
+| `get_finding` | One finding by id. |
+| `get_page_audit` | Audit of one page. |
+
+Write tool (`full` scope):
+
+| Tool | What it does |
+| --- | --- |
+| `start_audit` | Start a crawl for a URL. The only write tool. |
+
+The five new query tools (`ask`, `retrieve_chunks`, `list_crawls`,
+`list_entities`, `get_entity_graph`) run in process against a
+database session (`app/mcp/query.py`). The six pre-existing audit
+tools still call the REST API over HTTP with no auth header, a
+pre-existing gap that is out of Stage 3 scope; those calls 401
+against the live API.
+
+### 7.4 Tracing
+
+MCP ask calls are traced like REST ask calls: the `ask` tool runs
+inside an `mcp.ask` span, and the model calls underneath (decompose,
+rewrite, embedding, rerank, NER) land as Langfuse generations on the
+same trace, so an MCP answer can be followed end to end in Langfuse
+by its trace_id, exactly as a console answer can.
+
+### 7.5 Example (Python, MCP SDK)
+
+```python
+import asyncio
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+async def main():
+    token = "OPERATOR_TOKEN"  # from POST /api/auth/login, scope read or full
+    async with streamable_http_client(
+        "https://nexus-query-api.onrender.com/mcp",
+        headers={"Authorization": f"Bearer {token}"},
+    ) as (read_stream, write_stream, _get_session_id):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            result = await session.call_tool(
+                "ask",
+                {
+                    "crawl_id": "84a9f694-8c8e-5a87-87d2-7e1b58485c2f",
+                    "question": "What is this business about, and who are the key decision makers?",
+                    "multi_hop": True,
+                },
+            )
+            print(result.content[0].text)
+
+asyncio.run(main())
+```
+
+The answer is the same JSON the REST ask endpoint returns, with a
+citation per claim. A read-scoped token can run this example; it
+cannot call `start_audit`.
+
+### 7.6 Tests
+
+`tests/test_mcp_scopes.py` (13 tests: scope rank, claim round-trip,
+default full, old token without a claim, unknown scope rejected,
+`require_scope` 403, `require_mcp_scope` behaviour, login accepts
+and returns a scope, login rejects an unknown scope with 422).
+`tests/test_mcp_query.py` (9 tests: the five new tools with mocked
+query functions, reason passthrough, read token cannot start a
+crawl, full token can, read token can ask). `tests/test_mcp_http.py`
+(5 tests: a real MCP client over ASGI transport lists all 11 tools,
+ask returns a cited answer, a read token cannot call a write tool,
+a read token can call read tools, no token is rejected with 401).
+
+---
+
 ## 8. Quick reference (one page)
 
 - **Live URLs:** console `https://console.jouledynamics.me` ·

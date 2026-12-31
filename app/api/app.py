@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Dict
 
 from fastapi import Depends, FastAPI, Request
@@ -51,6 +51,7 @@ from app.api.schemas import ErrorDetail, ErrorResponse
 from app.config import settings
 from app.db.engine import close_engine
 from app.embed_worker import run_embed_worker_for_crawl
+from app.mcp.http import create_mcp_http_app
 from app.models.schema import Crawl, init_db
 from app.orchestrator import janitor_loop
 from app.persistence_worker import run_persistence_worker_for_crawl
@@ -317,7 +318,20 @@ async def lifespan(app: FastAPI):
         embed_manager_task = asyncio.create_task(run_multitenant_embed_manager())
         janitor_task = asyncio.create_task(run_multitenant_janitor_manager())
 
-    yield
+    # The MCP session manager must run for /mcp to serve requests. The
+    # mounted streamable HTTP app's own lifespan never runs (only the
+    # top-level app's lifespan runs), and without the manager's task
+    # group every MCP request fails with "Task group is not
+    # initialized". It is entered here, around the serving lifetime,
+    # and stops when shutdown begins.
+    from app.mcp.http import get_mcp_session_manager
+
+    _mcp_manager = get_mcp_session_manager()
+    if _mcp_manager is not None:
+        async with _mcp_manager.run():
+            yield
+    else:
+        yield
 
     # Shutdown sequence
     if manager_task and not manager_task.done():
@@ -626,6 +640,18 @@ def create_app() -> FastAPI:
             "service": "nexus-audit-crawler-api",
             "dependencies": dependencies,
         }
+
+    # Stage 3: MCP server at /mcp (streamable HTTP), authenticated with
+    # the operator JWT and its scope. The mount is skipped when the MCP
+    # SDK is not installed, so startup never fails on a missing extra.
+    # The streamable HTTP app serves its endpoint at /mcp itself, so it
+    # is mounted at the root and placed last, after every other route:
+    # /api/*, /health, / and /ready match first, and only /mcp (and
+    # unknown paths, which 404 inside the MCP app) reach it. Mounting
+    # it under /mcp would put the endpoint at /mcp/mcp.
+    mcp_http_app = create_mcp_http_app()
+    if mcp_http_app is not None:
+        app.mount("/", mcp_http_app)
 
     return app
 
