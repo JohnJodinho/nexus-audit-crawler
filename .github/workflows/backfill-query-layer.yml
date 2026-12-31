@@ -1,9 +1,10 @@
 name: Backfill Query Layer
 
 # One-off backfill of the query-layer columns for pages crawled before
-# migrations 5 and 6 landed: pages.search_text (full-text search) and
-# page_chunks (hybrid retrieval, embedded with BGE). Runs only on manual
-# dispatch, never on push or pull_request.
+# migrations 5, 6 and 7 landed: pages.search_text (full-text search),
+# page_chunks (hybrid retrieval, embedded with BGE), and the entity
+# graph tables (graph_entities, graph_entity_mentions, graph_edges).
+# Runs only on manual dispatch, never on push or pull_request.
 #
 # Why Actions: the Render env values cannot be read back (the env list
 # returns names only, and the Vault never returns stored values), so no
@@ -11,16 +12,23 @@ name: Backfill Query Layer
 # The repo secrets DATABASE_URL and APP_WRITE_* already exist and are
 # the same ones the crawler dispatch workflow uses.
 #
-# Before dispatching a run that includes chunks, add EMBEDDING_API_KEY
-# as a repo secret in GitHub Settings > Secrets and variables > Actions.
-# The value is the NEXUS_API_KEY already saved in the Hugging Face
-# Space. The workflow fails loudly if the secret is missing, so a run
-# can never silently backfill chunks without embeddings.
+# Before dispatching a run that includes chunks or entities, add
+# EMBEDDING_API_KEY as a repo secret in GitHub Settings > Secrets and
+# variables > Actions. The value is the NEXUS_API_KEY already saved in
+# the Hugging Face Space. The workflow fails loudly if the secret is
+# missing, so a run can never silently backfill chunks without
+# embeddings, and the entities script refuses to run without it.
+#
+# The entities backfill needs a crawl ID: it rebuilds the graph rows
+# for one crawl at a time, so dispatch once per crawl (ZIT first, then
+# Joule). The search_text and chunks backfills cover all crawls when
+# no crawl ID is given.
 #
 # Dispatch from the Actions tab: pick Backfill Query Layer, choose
-# which backfill to run and an optional page limit, then Run workflow.
-# Both scripts are re-runnable and skip pages already done, so a
-# re-run after a failure picks up where the last run stopped.
+# which backfill to run, a crawl ID when running entities, and an
+# optional page limit, then Run workflow. All scripts are re-runnable
+# and skip pages already done, so a re-run after a failure picks up
+# where the last run stopped.
 
 on:
   workflow_dispatch:
@@ -34,6 +42,12 @@ on:
           - both
           - search_text
           - chunks
+          - entities
+      crawl-id:
+        description: "Crawl UUID for the entities backfill (required when backfill is entities)"
+        required: false
+        default: ""
+        type: string
       limit:
         description: "Backfill at most this many pages (empty means all)"
         required: false
@@ -42,7 +56,7 @@ on:
 
 jobs:
   backfill:
-    name: Backfill search text and chunks
+    name: Backfill query layer
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
@@ -84,14 +98,14 @@ jobs:
           EOF
 
       - name: Check EMBEDDING_API_KEY secret
-        if: ${{ inputs.backfill == 'both' || inputs.backfill == 'chunks' }}
+        if: ${{ inputs.backfill == 'both' || inputs.backfill == 'chunks' || inputs.backfill == 'entities' }}
         env:
           EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
         run: |
           if [ -z "$EMBEDDING_API_KEY" ]; then
             echo "EMBEDDING_API_KEY repo secret is missing."
             echo "Add it in GitHub Settings > Secrets and variables > Actions"
-            echo "before dispatching a run that includes chunks."
+            echo "before dispatching a run that includes chunks or entities."
             echo "The value is the NEXUS_API_KEY already saved in the Hugging Face Space."
             exit 1
           fi
@@ -127,3 +141,20 @@ jobs:
             LIMIT_ARGS="--limit ${{ inputs.limit }}"
           fi
           python scripts/backfill_chunks.py --embed $LIMIT_ARGS
+
+      - name: Backfill entities
+        if: ${{ inputs.backfill == 'entities' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EMBEDDING_API_KEY: ${{ secrets.EMBEDDING_API_KEY }}
+        run: |
+          if [ -z "${{ inputs.crawl-id }}" ]; then
+            echo "A crawl ID is required for the entities backfill."
+            echo "Pick the crawl (ZIT or Joule) and dispatch again with its UUID."
+            exit 1
+          fi
+          LIMIT_ARGS=""
+          if [ -n "${{ inputs.limit }}" ]; then
+            LIMIT_ARGS="--limit ${{ inputs.limit }}"
+          fi
+          python scripts/backfill_entities.py --crawl-id "${{ inputs.crawl-id }}" $LIMIT_ARGS
