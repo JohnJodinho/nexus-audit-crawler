@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import reason_codes
 from app.api.deps import get_db
 from app.api.routes.inspection import _require_crawl
 from app.embedding_client import (
@@ -133,6 +134,10 @@ async def _run_retrieval(
 
     vector_ids: list[int] = []
     embeddings_available = False
+    # The reason the retrieval degraded, when a leg failed or never
+    # ran. It is carried on the payload so the ask endpoint can
+    # propagate it, and so a degraded retrieval explains itself.
+    degraded_reason: dict[str, str] | None = None
     if embedding_configured():
         with trace_span("retrieval.vector", {"crawl_id": crawl_id}):
             try:
@@ -147,6 +152,15 @@ async def _run_retrieval(
                     crawl_id,
                     exc,
                 )
+                degraded_reason = reason_codes.reason(
+                    reason_codes.EMBEDDING_ERROR,
+                    "Embedding leg failed, retrieval ran BM25-only.",
+                )
+    else:
+        degraded_reason = reason_codes.reason(
+            reason_codes.EMBEDDING_UNCONFIGURED,
+            "Embedding service is not configured, retrieval ran BM25-only.",
+        )
 
     fused = fuse_bm25_vector(bm25_ids, vector_ids)
     bm25_rank = {chunk_id: pos + 1 for pos, chunk_id in enumerate(bm25_ids)}
@@ -193,6 +207,16 @@ async def _run_retrieval(
                     crawl_id,
                     exc,
                 )
+                if degraded_reason is None:
+                    code = reason_codes.for_embedding_error(exc)
+                    if code == reason_codes.RERANKER_TOO_MANY_TOKENS:
+                        detail = (
+                            "Reranker rejected the request "
+                            "(too_many_tokens), keeping fused order."
+                        )
+                    else:
+                        detail = "Reranker failed, keeping fused order."
+                    degraded_reason = reason_codes.reason(code, detail)
 
     ordered_ids = ordered_ids[:wanted]
     results: list[dict[str, Any]] = []
@@ -217,7 +241,7 @@ async def _run_retrieval(
             }
         )
 
-    return {
+    payload: dict[str, Any] = {
         "query": query,
         "crawl_id": crawl_id,
         "retrieval_mode": "hybrid" if embeddings_available else "bm25_only",
@@ -226,6 +250,9 @@ async def _run_retrieval(
         "total_candidates": len(fused),
         "results": results,
     }
+    if degraded_reason is not None:
+        payload["reason"] = degraded_reason
+    return payload
 
 
 @router.post("/{crawl_id}/retrieve")

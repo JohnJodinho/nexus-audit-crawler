@@ -47,6 +47,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import reason_codes
 from app.api.routes.retrieval import run_retrieval
 from app.ask_core import (
     NOT_STATED_ANSWER,
@@ -364,7 +365,10 @@ async def _run_multi_hop(
     verdict, answer and evidence, plus the combined answer and
     evidence. It also carries llm_status, so a rate-limited LLM is
     explicit (rate_limited with the retry-after) and never a silent
-    fallback to single-hop. When a site name is given it is passed
+    fallback to single-hop. Each hop and the top-level response carry
+    a reason when a leg failed or a hop was not answered, naming the
+    structured reason code, so a failure explains itself without
+    reading the trace. When a site name is given it is passed
     to the enrichment rewrite, so a hop that does not cover may be
     retried with a query naming the site being asked about; without
     one the rewrite behaves as before.
@@ -433,6 +437,7 @@ async def _run_multi_hop(
         # entity graph. Its people are claims with citations, and
         # they are added to this hop's evidence.
         graph_people_rows: list[dict[str, Any]] = []
+        graph_failed = False
         if is_people_role_question(sub_question, entities):
             try:
                 with trace_span(
@@ -448,6 +453,7 @@ async def _run_multi_hop(
                     type(exc).__name__,
                     exc,
                 )
+                graph_failed = True
                 graph_people_rows = []
             if graph_people_rows:
                 graph_answer = _graph_answer(graph_people_rows)
@@ -471,31 +477,54 @@ async def _run_multi_hop(
         )
         reranked_any = reranked_any or bool(retrieval.get("reranked"))
 
-        hops.append(
-            {
-                "hop": hop_no,
-                "sub_question": sub_question,
-                "route": route,
-                "named_entities": [
-                    {"text": e.get("text"), "label": e.get("label")}
-                    for e in entities
-                ],
-                "answered": covered,
-                "verdict": "answered" if covered else "not_stated",
-                "answer": answer,
-                "evidence": evidence,
-                "enriched": enriched,
-                "enriched_query": enriched_query,
-                "graph_people": [
-                    {
-                        "person": row.get("person"),
-                        "role": row.get("role"),
-                        "org": row.get("org"),
-                    }
-                    for row in graph_people_rows
-                ],
-            }
-        )
+        # The reason this hop is the way it is, when something
+        # failed. A request-time leg failure comes first, because it
+        # may have changed the outcome; then a failed graph hop; then
+        # not_covered when nothing covered the sub-question. A
+        # configuration state (embedding_unconfigured) is not
+        # propagated. An answered hop with no leg failure carries no
+        # reason.
+        hop_reason: dict[str, str] | None = None
+        hop_retrieval_reason = retrieval.get("reason")
+        if reason_codes.is_leg_failure(hop_retrieval_reason):
+            hop_reason = hop_retrieval_reason
+        elif graph_failed:
+            hop_reason = reason_codes.reason(
+                reason_codes.GRAPH_HOP_FAILED,
+                "Graph hop failed, the hop fell back to retrieval "
+                "evidence only.",
+            )
+        elif not covered:
+            hop_reason = reason_codes.reason(
+                reason_codes.NOT_COVERED,
+                "No retrieved chunk scored above the coverage threshold.",
+            )
+        hop: dict[str, Any] = {
+            "hop": hop_no,
+            "sub_question": sub_question,
+            "route": route,
+            "named_entities": [
+                {"text": e.get("text"), "label": e.get("label")}
+                for e in entities
+            ],
+            "answered": covered,
+            "verdict": "answered" if covered else "not_stated",
+            "answer": answer,
+            "evidence": evidence,
+            "enriched": enriched,
+            "enriched_query": enriched_query,
+            "graph_people": [
+                {
+                    "person": row.get("person"),
+                    "role": row.get("role"),
+                    "org": row.get("org"),
+                }
+                for row in graph_people_rows
+            ],
+        }
+        if hop_reason is not None:
+            hop["reason"] = hop_reason
+        hops.append(hop)
 
     answered_hops = sum(1 for hop in hops if hop["answered"])
     if answered_hops == len(hops) and hops:
@@ -506,7 +535,21 @@ async def _run_multi_hop(
         verdict = "not_stated"
 
     combined_answer = "\n\n".join(hop["answer"] for hop in hops)
-    return {
+    # The reason the response is the way it is, when something
+    # failed. An LLM failure comes first, because a failed split
+    # degrades the whole question to single-hop; then the first hop
+    # reason, which names the leg that failed or the uncovered hop.
+    # An answered response with no leg failure carries no reason.
+    llm_reason = reason_codes.for_llm_status(
+        getattr(client, "last_llm_status", {"status": "ok"})
+    )
+    hop_reasons = [
+        hop["reason"] for hop in hops if hop.get("reason") is not None
+    ]
+    top_reason = llm_reason if llm_reason is not None else (
+        hop_reasons[0] if hop_reasons else None
+    )
+    response: dict[str, Any] = {
         "question": question,
         "crawl_id": str(crawl_uuid),
         "trace_id": current_trace_id(),
@@ -528,3 +571,6 @@ async def _run_multi_hop(
             client, "last_llm_status", {"status": "ok"}
         ),
     }
+    if top_reason is not None:
+        response["reason"] = top_reason
+    return response
