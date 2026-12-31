@@ -49,11 +49,13 @@ from app.models.schema import GraphEdge, GraphEntity, GraphEntityMention, Page, 
 
 log = logging.getLogger("audit_crawler.graph_entities")
 
-# NER input cap. The page search text can be up to 200,000 chars; the
-# NER endpoint is not documented with a limit, so the input is capped
-# well under it. Team, about and home pages, where people and orgs are
-# named, are far shorter than this cap.
-NER_MAX_CHARS = 8000
+# NER input cap. The NER endpoint rejects text over its documented
+# limit of 2048 chars / 512 tokens with 400 text_too_long, so the
+# input is capped at that limit. One request per page, unchanged.
+# Team, about and home pages, where people and orgs are named, are
+# far shorter than this cap. Structure parsing still runs over every
+# chunk, so team-page names are caught even on long pages.
+NER_MAX_CHARS = 2048
 
 # Closed role vocabulary for team-page structure parsing. A role phrase
 # is matched as a prefix of the role text, longest phrase first, so
@@ -188,11 +190,19 @@ def extract_structured_entities(text: str) -> list[dict[str, Any]]:
 async def extract_named_entities(
     client: EmbeddingClient, text: str
 ) -> list[dict[str, Any]]:
-    """PERSON/ORG names from the small NER model, capped input."""
+    """PERSON/ORG names from the small NER model, capped input.
+
+    The model returns one span per occurrence, so a name repeated in
+    the page text comes back several times. Duplicates are dropped
+    here, first occurrence kept: the mentions table holds one row per
+    (entity, chunk) pair, so a repeated name would otherwise fail the
+    store with a unique constraint violation.
+    """
     if not text or not text.strip():
         return []
     data = await client.extract_names(text[:NER_MAX_CHARS])
     names = []
+    seen: set[tuple[str, str]] = set()
     for item in data:
         label = str(item.get("label", ""))
         if label not in ("PERSON", "ORG"):
@@ -200,6 +210,10 @@ async def extract_named_entities(
         name = normalize_entity_name(str(item.get("text", "")))
         if not name:
             continue
+        key = (name.lower(), label)
+        if key in seen:
+            continue
+        seen.add(key)
         names.append(
             {
                 "name": name,
@@ -233,9 +247,14 @@ def link_entities_to_chunks(
     ``chunks`` is a list of {"id", "text"}. A chunk mentions an entity
     when the entity name appears in the chunk text as a whole word
     phrase, case-insensitive. Returns {"entity_name", "entity_label",
-    "chunk_id"} rows, one per entity per chunk.
+    "chunk_id"} rows, one per entity per chunk. The same entity may
+    arrive twice (NER and structure both name it), so rows are
+    deduped on (entity, chunk): the mentions table holds one row per
+    (entity, chunk) pair, and a second row would fail the store with
+    a unique constraint violation.
     """
     mentions: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int]] = set()
     for entity in entities:
         name = str(entity.get("name", "") or "")
         if len(name) < 3:
@@ -245,6 +264,14 @@ def link_entities_to_chunks(
             continue
         for chunk in chunks:
             if pattern.search(str(chunk.get("text", "") or "")):
+                key = (
+                    normalize_entity_name(name).lower(),
+                    str(entity.get("label", "")),
+                    int(chunk["id"]),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
                 mentions.append(
                     {
                         "entity_name": name,
@@ -436,6 +463,57 @@ async def store_page_entities(
     }
 
 
+def build_role_edges(
+    entities: list[dict[str, Any]],
+    mentions: list[dict[str, Any]],
+    page_org: str | None,
+) -> list[dict[str, Any]]:
+    """has_role edges: a PERSON with a role links to the page org.
+
+    One edge per person, org and role. The same person may be
+    mentioned in several chunks, so edges are deduped on (person,
+    org, role): the edges table holds one row per (crawl, source,
+    target, relation, role), and a second row for another chunk
+    would fail the store with a unique constraint violation. The
+    first chunk where the person is mentioned is kept as evidence.
+    """
+    role_edges: list[dict[str, Any]] = []
+    if not page_org:
+        return role_edges
+    role_by_person: dict[str, dict[str, Any]] = {}
+    for entity in entities:
+        if entity.get("label") == "PERSON" and entity.get("role"):
+            key = normalize_entity_name(str(entity["name"])).lower()
+            role_by_person.setdefault(key, entity)
+    seen: set[tuple[str, str, str]] = set()
+    for mention in mentions:
+        if mention["entity_label"] != "PERSON":
+            continue
+        key = normalize_entity_name(str(mention["entity_name"])).lower()
+        entity = role_by_person.get(key)
+        if entity is None:
+            continue
+        edge_key = (
+            key,
+            normalize_entity_name(page_org).lower(),
+            str(entity.get("role", "") or ""),
+        )
+        if edge_key in seen:
+            continue
+        seen.add(edge_key)
+        role_edges.append(
+            {
+                "source_name": str(mention["entity_name"]),
+                "source_label": "PERSON",
+                "target_name": page_org,
+                "target_label": "ORG",
+                "role": str(entity.get("role", "") or ""),
+                "chunk_id": int(mention["chunk_id"]),
+            }
+        )
+    return role_edges
+
+
 async def extract_page_entities(
     session_factory,
     crawl_id,
@@ -524,32 +602,7 @@ async def extract_page_entities(
             if org_counts
             else None
         )
-        role_edges: list[dict[str, Any]] = []
-        if page_org:
-            role_by_person: dict[str, dict[str, Any]] = {}
-            for entity in entities:
-                if entity.get("label") == "PERSON" and entity.get("role"):
-                    key = normalize_entity_name(str(entity["name"])).lower()
-                    role_by_person.setdefault(key, entity)
-            for mention in mentions:
-                if mention["entity_label"] != "PERSON":
-                    continue
-                key = normalize_entity_name(
-                    str(mention["entity_name"])
-                ).lower()
-                entity = role_by_person.get(key)
-                if entity is None:
-                    continue
-                role_edges.append(
-                    {
-                        "source_name": str(mention["entity_name"]),
-                        "source_label": "PERSON",
-                        "target_name": page_org,
-                        "target_label": "ORG",
-                        "role": str(entity.get("role", "") or ""),
-                        "chunk_id": int(mention["chunk_id"]),
-                    }
-                )
+        role_edges = build_role_edges(entities, mentions, page_org)
 
         async with session_factory() as session:
             async with session.begin():

@@ -24,6 +24,8 @@ from app.api.app import create_app
 from app.api.auth import Principal, require_authenticated_principal
 from app.api.deps import get_db, get_redis
 from app.graph_entities import (
+    NER_MAX_CHARS,
+    build_role_edges,
     extract_named_entities,
     extract_structured_entities,
     link_entities_to_chunks,
@@ -122,6 +124,94 @@ async def test_extract_named_entities_strips_articles():
     assert entities[0]["label"] == "ORG"
     assert entities[0]["source"] == "ner"
     assert entities[1]["name"] == "Ada Lovelace"
+
+
+async def test_extract_named_entities_dedupes_repeated_spans():
+    # The live NER model returns one span per occurrence: the ZIT
+    # id-card page returns PDF, JPEG, PNG and MB three times each.
+    # The mentions table holds one row per (entity, chunk) pair, so
+    # the repeats must be dropped here or the store fails with an
+    # IntegrityError on the second insert of the same pair.
+    class _FakeClient:
+        async def extract_names(self, text):
+            spans = []
+            for name in ("PDF", "JPEG", "PNG", "MB"):
+                spans.extend([{"text": name, "label": "ORG"}] * 3)
+            spans.append(
+                {"text": "Zibeh Institute of Technology", "label": "ORG"}
+            )
+            return spans
+
+    entities = await extract_named_entities(_FakeClient(), "some text")
+    assert [e["name"] for e in entities] == [
+        "PDF",
+        "JPEG",
+        "PNG",
+        "MB",
+        "Zibeh Institute of Technology",
+    ]
+
+
+def test_ner_max_chars_matches_service_limit():
+    # The NER endpoint rejects text over 2048 chars / 512 tokens
+    # with 400 text_too_long, which the backfill saw on long course
+    # pages. The cap must stay at the documented service limit.
+    assert NER_MAX_CHARS == 2048
+
+
+async def test_extract_named_entities_caps_input_at_service_limit():
+    class _FakeClient:
+        def __init__(self):
+            self.received = None
+
+        async def extract_names(self, text):
+            self.received = text
+            return []
+
+    client = _FakeClient()
+    await extract_named_entities(client, "x" * 5000)
+    assert client.received is not None
+    assert len(client.received) == 2048
+
+
+def test_link_entities_to_chunks_dedupes_repeat_mentions():
+    # The same name may arrive twice, once from NER and once from
+    # structure parsing. One mention row per (entity, chunk) pair.
+    entities = [
+        {"name": "PDF", "label": "ORG"},
+        {"name": "PDF", "label": "ORG"},
+    ]
+    chunks = [{"id": 7, "text": "The form accepts PDF uploads."}]
+    mentions = link_entities_to_chunks(entities, chunks)
+    assert mentions == [
+        {"entity_name": "PDF", "entity_label": "ORG", "chunk_id": 7}
+    ]
+
+
+def test_build_role_edges_dedupes_person_in_two_chunks():
+    # The edges table holds one row per (crawl, source, target,
+    # relation, role), so a person mentioned in two chunks must
+    # produce one edge, keeping the first chunk as evidence.
+    entities = [
+        {
+            "name": "Ada Lovelace",
+            "label": "PERSON",
+            "role": "Managing Director",
+            "source": "structure",
+        },
+        {"name": "ZIT", "label": "ORG", "role": "", "source": "ner"},
+    ]
+    mentions = [
+        {"entity_name": "Ada Lovelace", "entity_label": "PERSON", "chunk_id": 10},
+        {"entity_name": "Ada Lovelace", "entity_label": "PERSON", "chunk_id": 11},
+        {"entity_name": "ZIT", "entity_label": "ORG", "chunk_id": 10},
+    ]
+    edges = build_role_edges(entities, mentions, "ZIT")
+    assert len(edges) == 1
+    assert edges[0]["source_name"] == "Ada Lovelace"
+    assert edges[0]["target_name"] == "ZIT"
+    assert edges[0]["role"] == "Managing Director"
+    assert edges[0]["chunk_id"] == 10
 
 
 # ---------------------------------------------------------------------------
