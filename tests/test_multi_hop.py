@@ -37,10 +37,17 @@ from app.multi_hop import (
 class FakeLLMClient:
     """Stand-in for the Groq client: returns a canned reply or raises."""
 
-    def __init__(self, reply=None, exc=None, configured=True):
+    def __init__(
+        self, reply=None, exc=None, configured=True, last_llm_status=None
+    ):
         self._reply = reply
         self._exc = exc
         self._configured = configured
+        self.last_llm_status = (
+            last_llm_status
+            if last_llm_status is not None
+            else {"status": "ok"}
+        )
 
     @property
     def configured(self):
@@ -370,6 +377,9 @@ async def test_multi_hop_partial_when_one_hop_uncovered(mock_db_session):
     assert result["hops"][0]["answered"] is True
     assert result["hops"][1]["answered"] is False
     assert result["hops"][1]["answer"] == NOT_STATED_ANSWER
+    assert "reason" not in result["hops"][0]
+    assert result["hops"][1]["reason"]["code"] == "not_covered"
+    assert result["reason"]["code"] == "not_covered"
 
 
 async def test_multi_hop_not_stated_when_nothing_covered(mock_db_session):
@@ -394,6 +404,8 @@ async def test_multi_hop_not_stated_when_nothing_covered(mock_db_session):
     assert result["verdict"] == "not_stated"
     assert result["answered"] is False
     assert result["answer"] == NOT_STATED_ANSWER
+    assert result["hops"][0]["reason"]["code"] == "not_covered"
+    assert result["reason"]["code"] == "not_covered"
 
 
 async def test_multi_hop_graph_hop_names_people_with_roles(mock_db_session):
@@ -466,6 +478,47 @@ async def test_multi_hop_graph_failure_does_not_fail_hop(mock_db_session):
         )
     assert result["hops"][0]["answered"] is True
     assert result["hops"][0]["graph_people"] == []
+    assert result["hops"][0]["reason"]["code"] == "graph_hop_failed"
+    assert result["reason"]["code"] == "graph_hop_failed"
+
+
+async def test_multi_hop_rate_limited_llm_carries_reason(mock_db_session):
+    crawl_uuid = uuid.uuid4()
+    retrieval = _retrieval(
+        [_result(1, "We are a technology institute.", rerank_score=0.9)]
+    )
+    ner = AsyncMock(return_value=[])
+    run_mock = AsyncMock(return_value=retrieval)
+    fake_llm = FakeLLMClient(
+        exc=LLMError("LLM rate limited the request (429) on both models."),
+        last_llm_status={"status": "rate_limited", "retry_after": 5},
+    )
+    with (
+        patch("app.multi_hop._named_entities", new=ner),
+        patch("app.multi_hop.run_retrieval", new=run_mock),
+        patch(
+            "app.multi_hop.graph_people",
+            new=AsyncMock(return_value=[]),
+        ),
+    ):
+        result = await run_multi_hop(
+            mock_db_session,
+            crawl_uuid,
+            "What is this business about, and who leads the programme?",
+            10,
+            llm_client=fake_llm,
+        )
+    # The split failed, so the whole question is one hop, but the hop
+    # itself is answered by retrieval. The top-level reason still names
+    # the LLM failure, because the decomposition leg failed.
+    assert result["verdict"] == "answered"
+    assert len(result["hops"]) == 1
+    assert "reason" not in result["hops"][0]
+    assert result["reason"]["code"] == "rate_limited"
+    assert result["reason"]["detail"] == (
+        "Both models rate limited, retry after 5s."
+    )
+    assert result["llm_status"]["status"] == "rate_limited"
 
 
 async def test_multi_hop_local_fallback_to_both(mock_db_session):

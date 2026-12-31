@@ -678,18 +678,25 @@ trace id. The ask response also carries `trace_id` in its body
 (single-hop and multi-hop). Every LLM call is recorded as a
 Langfuse generation with its model, inputs, outputs, token usage,
 latency and status (`llm.decompose`, `llm.rewrite`), including
-failures with their reason code. `app/reason_codes.py` lists every
+failures with their reason code. Every embedding, rerank and NER
+call is recorded the same way (`embedding.embed`, `rerank.rerank`,
+`ner.extract`). `app/reason_codes.py` lists every
 structured reason code (`rate_limited`, `llm_unconfigured`,
 `llm_auth_error`, `reranker_too_many_tokens`, `graph_hop_failed`,
 and so on). Tracing is fail-open: with no Langfuse keys, or when
 the client cannot be built, every tracing call is a no-op and the
 API works exactly as before. The Langfuse client (v5, OTel-native)
 exports OpenTelemetry spans to Langfuse Cloud; `trace_span()` opens
-a span per layer under the request trace id. Embedding, rerank and
-NER tracing, spans across the remaining layers, and console
-surfacing of the trace id and reason follow in later Stage 2
-work. Traces are read back through the Langfuse MCP server
-(`https://cloud.langfuse.com/api/public/mcp`).
+a span per layer under the request trace id. A failure response
+carries a `reason` field with the structured code (and a short
+detail): the ask and multi-hop responses when not answered or a leg
+failed, each multi-hop hop on its own, and the retrieval payload
+when a leg degraded. A leg that failed at request time is
+propagated to the ask response; a configuration state
+(`embedding_unconfigured`) is not, because the retrieval ran in its
+configured mode. Console surfacing of the trace id and reason
+follows in later Stage 2 work. Traces are read back through the
+Langfuse MCP server (`https://cloud.langfuse.com/api/public/mcp`).
 
 ---
 

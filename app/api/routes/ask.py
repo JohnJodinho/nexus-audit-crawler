@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import reason_codes
 from app.api.deps import get_db
 from app.api.routes.inspection import _require_crawl
 from app.api.routes.retrieval import run_retrieval
@@ -147,7 +148,24 @@ async def _answer_single_hop(
             enriched = True
 
     evidence = _evidence(retrieval)
-    return {
+    # The reason the answer is the way it is, when something failed.
+    # A request-time leg failure comes first, because it may have
+    # changed the outcome; otherwise a not-stated answer is
+    # not_covered. A configuration state (embedding_unconfigured) is
+    # not propagated: the retrieval ran in its configured mode, and
+    # the response already carries retrieval_mode and
+    # embeddings_available. An answered response with no leg failure
+    # carries no reason.
+    ask_reason: dict[str, str] | None = None
+    retrieval_reason = retrieval.get("reason")
+    if reason_codes.is_leg_failure(retrieval_reason):
+        ask_reason = retrieval_reason
+    elif not covered:
+        ask_reason = reason_codes.reason(
+            reason_codes.NOT_COVERED,
+            "No retrieved chunk scored above the coverage threshold.",
+        )
+    response: dict[str, Any] = {
         "question": question,
         "crawl_id": crawl_id,
         "trace_id": current_trace_id(),
@@ -165,3 +183,6 @@ async def _answer_single_hop(
         "embeddings_available": retrieval.get("embeddings_available"),
         "reranked": retrieval.get("reranked"),
     }
+    if ask_reason is not None:
+        response["reason"] = ask_reason
+    return response

@@ -227,6 +227,7 @@ async def test_ask_global_route_answers_from_top_chunk(client, mock_db_session):
     assert body["answered"] is True
     assert body["verdict"] == "answered"
     assert body["answer"] == "We offer 45 professional courses."
+    assert "reason" not in body
     assert len(body["evidence"]) == 1
     assert body["evidence"][0]["rank"] == 1
     assert body["evidence"][0]["chunk_id"] == 1
@@ -286,7 +287,74 @@ async def test_ask_not_stated_when_no_covering_chunk(client, mock_db_session):
     assert body["answered"] is False
     assert body["verdict"] == "not_stated"
     assert body["answer"] == NOT_STATED_ANSWER
+    assert body["reason"]["code"] == "not_covered"
     assert len(body["evidence"]) == 1
+
+
+async def test_ask_propagates_retrieval_reason_when_leg_fails(
+    client, mock_db_session
+):
+    crawl_uuid = uuid.uuid4()
+    mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
+    retrieval = _retrieval(
+        [_result(1, "We offer 45 professional courses.", rerank_score=0.9)],
+        mode="bm25_only",
+    )
+    retrieval["reason"] = {
+        "code": "embedding_error",
+        "detail": "Embedding leg failed, retrieval ran BM25-only.",
+    }
+    ner_patches = _patch_ner([])
+    with (
+        ner_patches[0],
+        ner_patches[1],
+        patch(
+            "app.api.routes.ask.run_retrieval",
+            new=AsyncMock(return_value=retrieval),
+        ),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/ask",
+            json={"question": "How many courses are offered?", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["answered"] is True
+    assert body["verdict"] == "answered"
+    assert body["reason"]["code"] == "embedding_error"
+
+
+async def test_ask_does_not_propagate_unconfigured_reason(
+    client, mock_db_session
+):
+    crawl_uuid = uuid.uuid4()
+    mock_db_session.execute.side_effect = [_crawl_result(crawl_uuid)]
+    retrieval = _retrieval(
+        [_result(1, "We offer 45 professional courses.", rerank_score=0.9)],
+        mode="bm25_only",
+    )
+    retrieval["reason"] = {
+        "code": "embedding_unconfigured",
+        "detail": "Embedding service is not configured.",
+    }
+    ner_patches = _patch_ner([])
+    with (
+        ner_patches[0],
+        ner_patches[1],
+        patch(
+            "app.api.routes.ask.run_retrieval",
+            new=AsyncMock(return_value=retrieval),
+        ),
+    ):
+        resp = await client.post(
+            f"/api/crawls/{crawl_uuid}/ask",
+            json={"question": "How many courses are offered?", "limit": 10},
+        )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["answered"] is True
+    assert body["verdict"] == "answered"
+    assert "reason" not in body
 
 
 async def test_ask_fallback_to_both_when_local_uncovered(client, mock_db_session):
